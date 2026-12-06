@@ -16,6 +16,7 @@ mode=sys.argv[1] if len(sys.argv)>1 else 'menu'
 for p in [out/'catalogue.bin',out/'ui_test.bin',out/'ui_keys.bin',out/'ui_times.bin',out/'exit_test.bin',out/'ui_mouse.bin',out/'data_path.bin',out/'rng_fixture.bin',out/'ui_live.bin',out/'ui_pointer_direct.bin']:
     if p.exists():p.unlink()
 (out/'ft_fault.bin').unlink(missing_ok=True)
+(out/'ft_write_fail.bin').unlink(missing_ok=True)
 (out/'cmd_torn.bin').unlink(missing_ok=True)
 (out/'alloc_fault.bin').unlink(missing_ok=True)
 if os.environ.get('HMM2_QEMU_DAT'):(out/'data_path.bin').write_bytes(str(package.resolve()).replace('\\','/').encode('utf-8')+b'\0')

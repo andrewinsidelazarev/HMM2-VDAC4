@@ -37,6 +37,7 @@ static uint32_t ui_times[128]={2500,5000,7500,10000,16000,22000,30000,35000,4000
 static uint32_t package_size,sd_latency[2];
 static unsigned exit_test;static volatile unsigned task_finished,exit_loading_active;
 static uint32_t ft_fault_after;static unsigned ft_fault_started;
+static uint32_t ft_write_fail_after,ft_write_fail_slot0;static unsigned ft_write_fail_started;
 /* Test fixture only: successful register reads with a permanently pending swap. */
 static uint32_t swap_fault_after;static unsigned swap_fault_started;
 static uint32_t cmd_torn_after,cmd_torn_words;static unsigned cmd_torn_done,cmd_cursor_resumed;
@@ -285,12 +286,20 @@ static void refresh_input(void){
 }
 /* Codex: длительность щелчка остаётся параметром сценария сборки 91. */
 static uint32_t click_hold=1;
-static int ft_open(uint32_t ms){(void)ms;tang_core=2;ft_cfg=5;logline("QEMU: FT812 открыт");return ZM_OK;}
+static uint32_t ft_open_not_ready;
+static int ft_open(uint32_t ms){
+    if(ft_open_not_ready){--ft_open_not_ready;logline("QEMU: FT startup not ready, remaining=%lu timeout=%lu",(unsigned long)ft_open_not_ready,(unsigned long)ms);return ZM_NOT_FOUND;}
+    tang_core=2;ft_cfg=5;logline("QEMU: FT812 открыт");return ZM_OK;
+}
 static void ft_close(void){ft_cfg&=~4u;}
 static int core_back(uint32_t ms){(void)ms;tang_core=1;ft_cfg=0;return ZM_OK;}
 /* Codex: ввод сценария начинается после первого показанного кадра, как у игрока. */
 static volatile uint32_t first_frame_ready;
 static int ft_write(uint32_t addr,const uint32_t *words,uint32_t count){
+    if(ft_write_fail_after&&frames>=ft_write_fail_after&&xTaskGetCurrentTaskHandle()==game_handle){
+        if(!ft_write_fail_started){ft_write_fail_started=1;if(ft_write_fail_slot0){tang_core=1;ft_cfg=0;}logline("QEMU: injected FT WRITE error frame=%u slot0=%u",frames,(unsigned)ft_write_fail_slot0);}
+        return ZM_ERROR;
+    }
     xSemaphoreTake(trace_lock,portMAX_DELAY);
     if(addr>=0x308000&&addr<0x309000&&xTaskGetCurrentTaskHandle()!=game_handle){
         if(cmd_torn_after&&frames>=cmd_torn_after&&!cmd_torn_done){
@@ -365,8 +374,12 @@ void app_main(void){
     if(control>=0){host_read(control,ui_times,sizeof(ui_times));host_close(control);}
     control=host_open(HMM2_TEST_BASE "/qemu_stage1/exit_test.bin",1);
     if(control>=0){host_read(control,&exit_test,4);host_close(control);testing=1;frame_limit=0xffffffffu;if(exit_test<3)key_count=0;}
+    control=host_open(HMM2_TEST_BASE "/qemu_stage1/ft_write_fail.bin",1);
+    if(control>=0){uint32_t settings[2]={0};host_read(control,settings,sizeof(settings));host_close(control);ft_write_fail_after=settings[0];ft_write_fail_slot0=settings[1];}
     control=host_open(HMM2_TEST_BASE "/qemu_stage1/ft_fault.bin",1);
     if(control>=0){host_read(control,&ft_fault_after,4);host_close(control);}
+    control=host_open(HMM2_TEST_BASE "/qemu_stage1/ft_open_not_ready.bin",1);
+    if(control>=0){host_read(control,&ft_open_not_ready,4);host_close(control);}
     control=host_open(HMM2_TEST_BASE "/qemu_stage1/swap_fault.bin",1);
     if(control>=0){host_read(control,&swap_fault_after,4);host_close(control);}
     control=host_open(HMM2_TEST_BASE "/qemu_stage1/cmd_torn.bin",1);
@@ -474,11 +487,11 @@ void app_main(void){
             if(exit_test<2||!exit_step)app->command(0x75,input,n);
             if(app->poll)app->poll(millis());
             delay(50);
-            if((ft_fault_after||alloc_fault_after||swap_fault_after) && task_finished){
+            if((ft_fault_after||alloc_fault_after||swap_fault_after||ft_write_fail_after) && task_finished){
                 app->command(0x73,NULL,0);unsigned state=response[0];app->stop();
                 logline("QEMU: exit %s fault_injected=%u state=%u core=%u host=%s task_finished=%u",
-                    (ft_fault_started||alloc_fault_started||swap_fault_started)&&state==255&&tang_core==1&&!(ft_cfg&4)?"verified":"FAILED",
-                    ft_fault_started||alloc_fault_started||swap_fault_started,state,tang_core,(ft_cfg&4)?"ESP":"Evo",task_finished);
+                    (ft_fault_started||alloc_fault_started||swap_fault_started||ft_write_fail_started)&&state==(ft_write_fail_started&&ft_write_fail_slot0?3u:255u)&&tang_core==1&&!(ft_cfg&4)?"verified":"FAILED",
+                    ft_fault_started||alloc_fault_started||swap_fault_started||ft_write_fail_started,state,tang_core,(ft_cfg&4)?"ESP":"Evo",task_finished);
                 host_close(trace);capture_done=1;
             }else if(exit_test && task_finished){
                 if(exit_test>=3){

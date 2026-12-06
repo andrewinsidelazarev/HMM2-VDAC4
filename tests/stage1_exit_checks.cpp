@@ -3,6 +3,7 @@
 #include <cstring>
 #include <csetjmp>
 #include <cstdlib>
+#include <initializer_list>
 extern "C" {
 #include "hmm_core.h"
 #include "hmm_platform.h"
@@ -15,6 +16,7 @@ char hmm_error[96];
 static std::jmp_buf escape;
 static unsigned tick,personality=1,ft_cfg,last_ok,last_cmd,request,closes,backs,fences;
 static bool cancel_io,read_error,bad_id,back_error,opening_error;
+static unsigned stop_start,finish_after=~0u;
 static void require(bool value,const char*message){if(!value){std::fprintf(stderr,"FAIL %s\n",message);std::exit(1);}}
 extern "C" {
 void hmm_fail(const char*){hmm_io_cancel();std::longjmp(escape,1);}
@@ -22,6 +24,16 @@ int hmm_game_main(int,char**){return 0;}
 void hmm_runtime_close(){require(hmm_state!=3,"done before cleanup");}
 void hmm_loading_tick(){}
 void hmm_gpu_init(){}
+void hmm_gpu_shutdown(){}
+void hmm_gpu_busy_enter(){}
+void hmm_gpu_busy_leave(){}
+void hmm_gpu_wait_swap(){}
+void hmm_ru_graphics(uint32_t,uint32_t,uint32_t){require(false,"unexpected locale path in stop test");}
+int hmm_audio_self(){return 0;}
+int hmm_exception_pending(){return 0;}
+void hmm_input_frame(){}
+void hmm_input_stats(uint32_t *out,int){std::memset(out,0,6*sizeof(*out));}
+void hmm_memory_line(unsigned){}
 void hmm_gpu_frame(const uint8_t*,const uint8_t*,int,int){}
 void hmm_gpu_stats(uint32_t*a,uint32_t*b,uint32_t*c){*a=*b=*c=0;}
 uint32_t hmm_gpu_pending_ms(){return 0;}
@@ -31,7 +43,7 @@ int main(){
     zm_core_t core{};hmm_core=&core;core.size=sizeof(core);core.log=logline;
     core.mutex_create=[]()->void*{return (void*)1;};core.signal_create=core.mutex_create;
     core.mutex_lock=[](void*){};core.mutex_unlock=[](void*){};core.signal_give=[](void*){};
-    core.millis=[]()->uint32_t{return tick;};core.delay=[](uint32_t n){tick+=n;};
+    core.millis=[]()->uint32_t{return tick;};core.delay=[](uint32_t n){tick+=n;if(finish_after!=~0u&&(unsigned)(tick-stop_start)>=finish_after)hmm_done=1;};
     core.event=[](uint8_t,const void*p,uint16_t,uint32_t)->int{request=*(const uint16_t*)p;return ZM_OK;};
     core.reply=[](uint8_t c,const void*p,uint16_t)->int{last_cmd=c;last_ok=((const uint8_t*)p)[c==0xf6?2:0];return ZM_OK;};
     core.signal_wait=[](void*,uint32_t)->int{if(cancel_io)hmm_session_request_stop();else tick+=10001;return ZM_TIMEOUT;};
@@ -78,9 +90,21 @@ int main(){
         back_error=fail!=0;hmm_session_reset();require(hmm_video_open()==1,"video reopen");hmm_state=1;
         hmm_session_task(nullptr);require(hmm_done&&hmm_state==(fail?255:3),"completion state");
     }
-    back_error=false;opening_error=true;hmm_session_reset();require(!hmm_video_open(),"partial ft_open");
+    back_error=false;opening_error=true;hmm_session_reset();
+    if(!setjmp(escape)){hmm_video_open();require(false,"partial ft_open must fail");}
     require(!hmm_video_open(),"partial open reported as ready");
     hmm_session_request_stop();hmm_session_task(nullptr);require(closes==5&&backs==3&&fences==3,"partial open cleanup");
+    unsigned stopcases=0;
+    for(unsigned start:{0u,0xffffff00u})for(unsigned finish:{0u,1u,499u,500u,501u,~0u}){
+        hmm_session_reset();tick=stop_start=start;finish_after=finish;hmm_done=finish==0;
+        hmm_session_stop();
+        const unsigned elapsed=tick-start;
+        require(!hmm_running,"stop did not clear running");
+        require(elapsed<=500,"stop blocked firmware LINK beyond500ms");
+        require(elapsed==(finish<=500?finish:500),"cooperative stop or deadline mismatch");
+        ++stopcases;
+    }
+    finish_after=~0u;std::printf("PASS stop500ms cooperative/hung/wrap cases=%u\n",stopcases);
     std::printf("PASS late replies=%u; silence, LINK error, bad ID ignored; SLOT0, Q, failed back, partial open\n",cases);
 }
 

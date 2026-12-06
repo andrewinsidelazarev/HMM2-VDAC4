@@ -1,5 +1,5 @@
 {
-  "build": 161,
+  "build": 179,
   "contains_game_dat": false,
   "requires_game_dat": true,
   "required_dat_path": "GAMES/VDAC4/HMM2 VDAC4/HMM2.DAT",
@@ -9,7 +9,7 @@
     {
       "path": "GAMES/VDAC4/HMM2 VDAC4/_HMM2.SPG",
       "bytes": 201216,
-      "sha256": "8611099addeaa561958b68c42cacb1b9d087cfc28f08a9036924cebfb8a21377"
+      "sha256": "24a05bb81bad789eec818f4afa9c1ac271ff43d916c198d5766bf3110c1c0cae"
     },
     {
       "path": "GAMES/VDAC4/HMM2 VDAC4/FHEROES2.CFG",
@@ -18,8 +18,8 @@
     },
     {
       "path": "GAMES/VDAC4/HMM2 VDAC4/HMM2.ELF",
-      "bytes": 1650544,
-      "sha256": "2c167945bfa71abeb76e8cb0545efecd10d7891efac438416aeabb2e6c08dd22"
+      "bytes": 1664848,
+      "sha256": "b00675b610b1d2f8775d49dca504e68012f097279731dcf19df9b025d1aa85b5"
     },
     {
       "path": "GAMES/VDAC4/HMM2 VDAC4/HSD.ELF",
@@ -83,8 +83,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 1789,
-      "sha256": "16be826d751c5fa94eb2310a4ee45317dda0f3597466c50fede8e5565591f26d"
+      "bytes": 2073,
+      "sha256": "fbb1fd70d8ad82fb550fd4642601ffa79511f4deeecf54e3c7679ed35d80f9c5"
     },
     {
       "path": "WC/ESP/OGG.ELF",
@@ -92,10 +92,15 @@
       "sha256": "80a32e2e9eb8e2319cdaed74b82f607e2d61ee2071cfc863ee1e5a184bfea142"
     }
   ],
-  "launcher_revision": "wc-f7-reserved",
-  "physical_speed_measured": true,
+  "launcher_revision": "180-fat32-dir-20261206",
+  "physical_speed_measured": false,
   "physical_speed_confirmed": false,
-  "build_notes": "../docs/BUILD161.md",
+  "build_notes": "../docs/BUILD179.md",
   "contains_language_resources": false,
-  "physical_levelup_cursor_verified": true
+  "physical_levelup_cursor_verified": true,
+  "loader_build": 180,
+  "usb_drive_required": true,
+  "module_limit_bytes": 2097152,
+  "board_dat_sha256": "4849d5f29d711d7bf47009317cea9b1f9e9390228c57af719c784722502a062a",
+  "board_dat_patch": "tools/patch_ftg_lighten.py"
 }

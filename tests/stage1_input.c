@@ -14,6 +14,7 @@ void hmm_loading_tick(void){}void hmm_status_input_seen(void){}
 extern void hmm_loading_mouse_begin(int,int);
 int hmm_audio_self(void){return 0;}
 int hmm_clock_sync(const uint8_t *rtc,size_t n){(void)rtc;(void)n;return 0;}
+void hmm_ru_graphics(uint32_t offset,uint32_t address,uint32_t size){(void)offset;(void)address;(void)size;abort();}
 static void *create(void){return (void*)1;}static void lock(void*p){(void)p;}
 static unsigned accepted,rejected;
 static int reply(uint8_t c,const void*p,uint16_t n){if(c==0xf1){assert(n==1);if(*(const uint8_t*)p)++accepted;else ++rejected;}return 0;}
@@ -146,6 +147,27 @@ int main(void){
     puts("INPUT OK movement make/repeat/break/new make");
     puts("INPUT OK PS2 shift/extended/release; Kempston; mouse wrap/buttons; stale release");
 #ifdef HMM2_INPUT_ONLY
+    now+=501;
+    uint8_t wheel_packet[]={0,0xef,9,7};
+    packet(wheel_packet,sizeof(wheel_packet));empty();
+    wheel_packet[1]=0xff;packet(wheel_packet,sizeof(wheel_packet));
+    e=next();assert(e.type==SDL_MOUSEWHEEL&&e.wheel.y==1);empty();
+    wheel_packet[1]=0x0f;packet(wheel_packet,sizeof(wheel_packet));
+    e=next();assert(e.type==SDL_MOUSEWHEEL&&e.wheel.y==1);empty();
+    wheel_packet[1]=0xef;packet(wheel_packet,sizeof(wheel_packet));
+    e=next();assert(e.type==SDL_MOUSEWHEEL&&e.wheel.y==-2);empty();
+    packet(wheel_packet,sizeof(wheel_packet));empty();
+    wheel_packet[1]=0xdf;wheel_packet[2]=10;packet(wheel_packet,sizeof(wheel_packet));
+    e=next();assert(e.type==SDL_MOUSEMOTION);
+    e=next();assert(e.type==SDL_MOUSEWHEEL&&e.wheel.y==-1);empty();
+    const uint8_t disconnected[]={0,0xff,0xff,0xff};
+    packet(disconnected,sizeof(disconnected));empty();
+    wheel_packet[1]=0x2f;packet(wheel_packet,sizeof(wheel_packet));empty();
+    now+=501;
+    wheel_packet[1]=0xcf;packet(wheel_packet,sizeof(wheel_packet));empty();
+    wheel_packet[1]=0xbf;packet(wheel_packet,sizeof(wheel_packet));
+    e=next();assert(e.type==SDL_MOUSEWHEEL&&e.wheel.y==-1);empty();
+    puts("INPUT OK wheel in both directions, rollover, idle, pointer order and reconnect baseline");
     return 0;
 #endif
     c.signal_give=lock;c.signal_wait=signal_wait;c.event=sd_event;hmm_package_size=547492852;

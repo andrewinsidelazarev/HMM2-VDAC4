@@ -2,7 +2,7 @@
  * CPU-участки создаются только при запросе пикселей неподдержанной операцией.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "hmm_platform.h"
-extern "C" {extern size_t hmm_heap_mid_bytes,hmm_heap_mid_peak;}
+extern "C" {extern size_t hmm_heap_mid_bytes,hmm_heap_mid_peak;size_t hmm_heap_segments_bytes(void);}
 #include "hmm_resources.h"
 #include "hmm_locale.h"
 #include <atomic>
@@ -212,6 +212,33 @@ bool status_hold_armed;
 // hmm_fail уходит исключением, и забытый мьютекс оставил бы задачу курсора висеть при выходе, а забытый счётчик — нет.
 std::atomic<int> gpu_busy{0},cursor_active{0};
 struct GpuBusy{GpuBusy(){hmm_gpu_busy_enter();}~GpuBusy(){hmm_gpu_busy_leave();}};
+/* Клод (167): пока Z80 по фоновому E6 пишет RAM_G, задача курсора в FT не ходит (hmm_io.c, hmm_remote_graphics_start). Стенд ПК
+ * грузит атласы синхронно. */
+#ifdef HMM2_HOST
+inline int gfx_inflight(){return 0;}
+inline void gfx_upload(uint32_t offset,uint32_t address,uint32_t bytes){hmm_remote_graphics(offset,address,bytes);}
+#else
+inline int gfx_inflight(){return hmm_gfx_inflight();}
+inline void gfx_upload(uint32_t offset,uint32_t address,uint32_t bytes){hmm_remote_graphics_start(offset,address,bytes);}
+#endif
+/* Клод (167): очередь предзагрузки — ключи ресурсов (группа<<16|кадр), см. prefetch_ahead и prefetch_step. prefetch_map — последний
+ * кадр был кадром карты целиком (кольцо, без плиток CPU): только после него шаг что-то грузит, иначе очередь сбрасывается. */
+constexpr unsigned PREFETCH_QUEUE=64,PREFETCH_KEYS=8,PREFETCH_AHEAD=8;
+uint32_t prefetch_queue[PREFETCH_QUEUE];unsigned prefetch_head,prefetch_tail;bool prefetch_map;
+// Счётчики за 100 кадров (строка HMM2 READS, pf=): в очередь, вытеснено из очереди, уже в RAM_G, загружено, КиБ.
+unsigned prefetch_count[5];
+/* Клод (167): кадры одного ICN лежат в нём подряд — шаги анимации героя в одном направлении (SORC32, SHADOW32…), соседние части
+ * многоклеточных гор и объектов (MTN*, OBJN*). Стенд (маршрут Alteris и диагональная прокрутка) показал: атлас, которого не хватило
+ * посреди кадра, почти всегда — начало такой серии, и следующие номера понадобятся через несколько кадров. Они встают в очередь;
+ * номера, чьи кадры лежат в уже загруженном атласе, шаг отсеет без загрузки. Прежняя попытка — клетки за краем окна — грузила
+ * в разы больше ненужного и не сокращала загрузки в кадре: в 167 её нет. */
+void prefetch_ahead(uint32_t key){
+    unsigned ahead=PREFETCH_AHEAD;
+#ifdef HMM2_HOST
+    if(const char *p=std::getenv("HMM2_PREFETCH_AHEAD"))ahead=unsigned(std::atoi(p));
+#endif
+    for(unsigned i=1;i<=ahead&&(key&65535u)+i<65536u;++i)hmm_gpu_prefetch_key(key+i);
+}
 volatile bool cursor_run,cursor_finished=true;
 // Клод: на стенде задача включается только сценой проверки курсора: прочие сцены сверяют кадры с виртуальными часами.
 #ifdef HMM2_HOST
@@ -256,10 +283,9 @@ HMM_SIZE_RENDER void put(uint32_t address,const uint32_t *p,unsigned count){
     while(count){unsigned n=std::min(count,1024u);if(hmm_core->ft_write(address,p,n)!=ZM_OK)hmm_fail("FT write failed");traffic+=n*4;address+=n*4;p+=n;count-=n;}
     link_ms+=hmm_core->millis()-start;
 }
-// Codex: Z80 Render_RuntimeObjectsCmd/Render_MapAnimCmd используют CMD_APPEND.
-// RAM_G хранит опубликованные слова; по LINK передаются только изменившиеся полосы.
-// Предыдущий DLSWAP уже завершён в hmm_video_frame, а RAM_G блока не читается scanout.
-// Клод: кольцо RAM_CMD выделено из append_dl: те же команды шлют ролики (hmm_gpu_clip_decode).
+// Клод: кольцо RAM_CMD — для команд сопроцессора: копии клеток фона (CMD_MEMCPY), окна, ролики (hmm_gpu_clip_decode).
+// Клод (166): список кадра через него больше не идёт (см. publish_dl): прежде RAM_G хранил опубликованные слова, а
+// CMD_APPEND копировал их в RAM_DL.
 // All callers own the GPU writer guard. Publish the local pointer only after
 // REG_CMD_WRITE succeeds: an aborted cursor packet must not expose parameters
 // from one command as the beginning of the next one.
@@ -294,6 +320,9 @@ HMM_SIZE_RENDER void copro_send(const uint32_t *commands,unsigned count,bool res
     traffic+=(count+1)*4;link_ms+=hmm_core->millis()-start;
 }
 void copro_wait(unsigned bytes){
+    // Клод (166): время ожидания сопроцессора BL616 — в журнал платы (copro= в строке HMM2 TIME3, мс за 100 кадров):
+    // после ухода списка кадра из CMD_APPEND здесь остаются копии клеток фона (CMD_MEMCPY) и команды окон.
+    Prof prof_copro(P_COPRO);
     uint32_t read,start=hmm_core->millis();
     for(;;){
         if(!hmm_running)hmm_fail("Application stopped");
@@ -309,20 +338,14 @@ void copro_wait(unsigned bytes){
         hmm_core->delay(1);
     }
 }
-void append_dl(unsigned count){
-    const uint32_t commands[]={0xffffff00u,0xffffff1eu,dl_address,count*4};
-    copro_send(commands,4);copro_wait();
-}
+/* Клод (166): список кадра пишется прямо в свободный банк RAM_DL по LINK (RAM_DL 0x300000 — штатный адрес ft_write в SDK),
+ * без копии в RAM_G и без CMD_APPEND. Копию RAM_G → RAM_DL делал BL616 по своему SPI (чтение 20 МГц, запись 40 МГц, порции
+ * по 64 слова): по оценке 3–4 мс на кадр ходьбы из ~6 мс всей публикации (журнал платы, сборка 165), и игра ждала его
+ * опросом по тику. Банк свободен: смена прошлого списка подтверждена вызывающим (wait_swap_locked), показываемый банк не
+ * трогается (ft_core.sv: u_dl0/u_dl1, active_dl). Пишется весь список: в свободном банке лежит список двухкадровой
+ * давности, и модель его содержимого не ведётся. Слова банка за концом списка (после DISPLAY) не исполняются. */
 void publish_dl(){
-    copro_recover();
-    for(unsigned at=0;at<words;){
-        if(at<lastwords&&dl[at]==lastdl[at]){++at;continue;}
-        const unsigned begin=at++;unsigned end=at;
-        // Codex: короткие неизменные промежутки дешевле послать одним пакетом LINK.
-        while(at<words&&at-end<64){if(at>=lastwords||dl[at]!=lastdl[at])end=at+1;++at;}
-        put(dl_address+begin*4,dl+begin,end-begin);at=end;
-    }
-    append_dl(words);
+    put(0x300000,dl,words);
     cursor_refresh_pending=false;
 }
 #ifdef HMM2_HOST
@@ -481,7 +504,11 @@ Texture texture(const Draw &d, const HmmFtImage *ft = nullptr){
     }else{
         const auto &r=ft?*ft:hmm_resource_ft(d.resource,d.raw);
         if(!hft_cache_get(&textures,UINT64_C(0x1000000000000000)|r.offset,r.bytes,&t.address,&upload))return texture_missing(r.bytes,"atlas");
-        if(upload){hmm_remote_graphics(r.offset,t.address,r.bytes);gpu_upload_bytes+=r.bytes;}
+        // Клод (167): атлас грузится в фоне; кадр примет итог до первой записи FT (публикация, CPU-текстура, сопроцессор).
+#ifdef HMM2_HOST
+        if(upload&&std::getenv("HMM2_PREFETCH_TRACE"))std::printf("UPLOAD frame=%u key=%08x raw=%d offset=%u bytes=%u\n",serial,unsigned(d.resource),int(d.raw),unsigned(r.offset),unsigned(r.bytes));
+#endif
+        if(upload){gfx_upload(r.offset,t.address,r.bytes);gpu_upload_bytes+=r.bytes;if(!d.raw&&d.resource)prefetch_ahead(d.resource);}
         t.stride=r.stride;t.height=r.height;t.cell=r.cell;
     }
     // Codex: общий банк CELL для кадров одной геометрии, включая монстров
@@ -501,7 +528,7 @@ Texture texture_strip(const HmmFtImage &r,unsigned k,unsigned rows){
     texture_tick();Texture t{};int upload;
     const uint32_t at=k*rows*r.stride,bytes=std::min<uint32_t>(rows*r.stride,r.bytes-at);
     if(!hft_cache_get(&textures,UINT64_C(0x6000000000000000)|(r.offset+at),bytes,&t.address,&upload))return texture_missing(bytes,"strip");
-    if(upload){hmm_remote_graphics(r.offset+at,t.address,bytes);gpu_upload_bytes+=bytes;}
+    if(upload){gfx_upload(r.offset+at,t.address,bytes);gpu_upload_bytes+=bytes;}
     t.stride=r.stride;t.height=std::min<unsigned>(rows,r.height-k*rows);t.cell=0;
     map_keep_texture();return t;
 }
@@ -825,25 +852,10 @@ bool cache_map_tiles(bool whole=false,bool bake=false,bool full=false){
 }
 }
 namespace {
-// The cursor task must yield to the game on a hard fault. A torn FIFO write
-// can be retried as soon as the chip has drained the commands it accepted.
-HMM_SIZE_RENDER bool task_copro_ready(){
-    if(!copro_unsettled)return true;
-    uint32_t written,read;
-    if(hmm_core->ft_read(0x3020fc,&written)!=ZM_OK||(written&3)||written>4092||
-       hmm_core->ft_read(0x3020f8,&read)!=ZM_OK||read!=written)return false;
-    command_position=written;copro_unsettled=false;return true;
-}
-// Клод: CMD_APPEND из задачи курсора: как append_dl, но без hmm_fail: исключение вне потока игры завершило бы всё приложение.
-HMM_SIZE_RENDER bool task_present_dl(unsigned count){
-    const uint32_t commands[]={0xffffff00u,0xffffff1eu,dl_address,count*4};
-    if(!copro_try_send(commands,4))return false;
-    for(const uint32_t start=hmm_core->millis();;){
-        uint32_t read;if(hmm_core->ft_read(0x3020f8,&read)!=ZM_OK||read==4095){copro_unsettled=true;return false;}
-        if(read==command_position)break;
-        if(hmm_core->millis()-start>2000){copro_unsettled=true;return false;}
-        hmm_core->delay(1);
-    }
+// Клод (166): публикация из задачи курсора — тот же прямой список в свободный банк RAM_DL (см. publish_dl) и DLSWAP, но без
+// hmm_fail: исключение вне потока игры завершило бы всё приложение. Сопроцессор задаче курсора больше не нужен.
+HMM_SIZE_RENDER bool task_present_dl(const uint32_t *list,unsigned count){
+    for(unsigned at=0;at<count;at+=1024)if(hmm_core->ft_write(0x300000+at*4,list+at,std::min(count-at,1024u))!=ZM_OK)return false;
     const uint32_t swap=2;swap_pending=true;
     return hmm_core->ft_write(0x302054,&swap,1)==ZM_OK;
 }
@@ -873,12 +885,11 @@ HMM_SIZE_RENDER void loader_list(unsigned shown,uint32_t (&list)[LOADER_WORDS]){
 HMM_SIZE_RENDER bool loader_tick(){
     const uint32_t now=hmm_core->millis();
     if(now-loader_ticked<100)return true;
-    if(!task_copro_ready())return false;
     uint32_t swap;if(hmm_core->ft_read(0x302054,&swap)!=ZM_OK)return false;
     if(swap)return true;
     const unsigned shown=loader_shown+(LOADER_FILL-loader_shown+63)/64;
     uint32_t list[LOADER_WORDS];loader_list(shown,list);
-    if(hmm_core->ft_write(dl_address,list,LOADER_WORDS)!=ZM_OK||!task_present_dl(LOADER_WORDS))return false;
+    if(!task_present_dl(list,LOADER_WORDS))return false;
     loader_shown=shown;loader_ticked=now;return true;
 }
 HMM_SIZE_RENDER void video_mode_game(){uint32_t v=0;put(0x302070,&v,1);v=640;put(0x302034,&v,1);v=480;put(0x302048,&v,1);v=1;put(0x302070,&v,1);}
@@ -887,16 +898,16 @@ HMM_SIZE_RENDER void video_mode_game(){uint32_t v=0;put(0x302070,&v,1);v=640;put
 HMM_SIZE_RENDER void loader_finish(){
     GpuBusy busy;loader_active=false;
     uint32_t v;wait_swap_locked();
-    copro_recover();
     // Клод: полоса шла к концу всё медленнее (шаг — остаток/64) и обрывалась первым кадром игры, не дойдя до конца
     // (пользователь, 02.11). Теперь она за несколько кадров дотягивается до конца и держится полной 150 мс.
+    // Клод (166): списки экрана загрузки — тоже прямо в RAM_DL (см. publish_dl).
     for(bool last=false;!last;){
         loader_shown=std::min(LOADER_FILL,loader_shown+96);last=loader_shown==LOADER_FILL;
-        uint32_t bar[LOADER_WORDS];loader_list(loader_shown,bar);put(dl_address,bar,LOADER_WORDS);append_dl(LOADER_WORDS);v=2;put(0x302054,&v,1);
+        uint32_t bar[LOADER_WORDS];loader_list(loader_shown,bar);put(0x300000,bar,LOADER_WORDS);v=2;put(0x302054,&v,1);
         wait_swap_locked();
     }
     hmm_core->delay(150);
-    const uint32_t list[]={0x26000007,0};put(dl_address,list,2);append_dl(2);v=2;put(0x302054,&v,1);
+    const uint32_t list[]={0x26000007,0};put(0x300000,list,2);v=2;put(0x302054,&v,1);
     wait_swap_locked();
     lastwords=0;video_mode_game();
 }
@@ -915,31 +926,28 @@ HMM_SIZE_RENDER bool cursor_apply(int x,int y,bool clock){
     };
     for(unsigned i=0;i<cursor_count&&!differs;++i)differs=lastdl[cursor_committed[i].index]!=patched(cursor_committed[i]);
     if(!differs)return true;
-    if(!task_copro_ready())return false;
     uint32_t swap;if(hmm_core->ft_read(0x302054,&swap)!=ZM_OK)return false;
     if(swap)return true;
+    // Клод (166): слова курсора правятся в копии последнего списка, и список целиком уходит в свободный банк RAM_DL.
+    // При отказе LINK показанный банк прежний, а cursor_refresh_pending заставит повторить публикацию.
     cursor_refresh_pending=true;
-    for(unsigned i=0;i<cursor_count;++i){const auto &p=cursor_committed[i];const uint32_t value=patched(p);
-        if(lastdl[p.index]==value)continue;
-        if(hmm_core->ft_write(dl_address+p.index*4,&value,1)!=ZM_OK){
-            // The write may have reached RAM_G even if its reply was lost.
-            lastdl[p.index]=~0u;return false;
-        }
-        lastdl[p.index]=value;
-    }
-    if(!task_present_dl(lastwords))return false;
+    for(unsigned i=0;i<cursor_count;++i)lastdl[cursor_committed[i].index]=patched(cursor_committed[i]);
+    if(!task_present_dl(lastdl,lastwords))return false;
     cursor_refresh_pending=false;
     ++cursor_swaps;return true;
 }
+// Клод (170): часы по требованию игры — на время записи сохранения (Game::Save), не дожидаясь CURSOR_CLOCK_MS без опроса ввода.
+std::atomic<int> cursor_wait{0};
+extern "C" void hmm_gpu_wait_cursor(int on){cursor_wait.store(on?1:0);}
 void cursor_task(void*){
     while(cursor_run&&hmm_running){
         hmm_core->delay(8);
         int x,y;hmm_loading_mouse(&x,&y);
-        const bool clock=hmm_core->millis()-hmm_input_polled()>CURSOR_CLOCK_MS;
+        const bool clock=cursor_wait.load()||hmm_core->millis()-hmm_input_polled()>CURSOR_CLOCK_MS;
         // Клод: «Map loading...» задача курсора больше не снимает (только hmm_status_hold_arm при проявлении карты).
         // Клод: обе стороны сначала ставят свой признак, потом читают чужой (seq_cst): вдвоём в FT не войдут.
         cursor_active.store(1);
-        if(!gpu_busy.load()){
+        if(!gpu_busy.load()&&!gfx_inflight()){
             if(loader_active)loader_tick();
             else cursor_apply(x,y,clock);
         }
@@ -969,6 +977,8 @@ extern "C" HMM_SIZE_RENDER void hmm_gpu_init(){
 #ifdef HMM2_HOST
 #endif
     int upload;
+    // Клод (166): блок RAM_G под копию списка больше не читается и не пишется (список идёт прямо в RAM_DL). Он оставлен
+    // закреплённым, чтобы адреса текстур в RAM_G и слова списков совпадали со сборкой 165 (так проверено равенство кадров).
     if(!hft_cache_get(&textures,UINT64_C(0x4000000000000000),DL_LIMIT*4,&dl_address,&upload))hmm_fail("RAM_G DL capacity");
     textures.entries[textures.last_entry].pins|=16;
     if(hmm_core->ft_read(0x3020fc,&command_position)!=ZM_OK||(command_position&3)||command_position>4092)hmm_fail("FT CMD position");
@@ -1026,7 +1036,7 @@ extern "C" HMM_SIZE_RENDER uint32_t hmm_gpu_clip_buffer(unsigned slot,unsigned b
 }
 extern "C" HMM_SIZE_RENDER void hmm_gpu_clip_decode(uint32_t offset,uint32_t size,uint32_t target){
     if(size>=CLIP_FIFO)hmm_fail("Clip frame exceeds FIFO");
-    // Клод: весь кадр без задачи курсора: её CMD_APPEND и DLSWAP не должны вклиниться в декодирование.
+    // Клод: весь кадр без задачи курсора: её запись списка и DLSWAP не должны вклиниться в декодирование.
     GpuBusy busy;
     uint32_t v;wait_swap_locked();
     const uint32_t fifo[]={0xffffff39u,clip_fifo,CLIP_FIFO};copro_send(fifo,3);copro_wait();
@@ -1206,7 +1216,7 @@ HMM_RENDER_NOINLINE bool rehandle_dl_full(){
 #include "hmm_rehandle_replay.inc"
 #include "hmm_body_plan.inc"
 extern "C" HMM_SIZE_RENDER void hmm_gpu_scene_frame(const uint8_t*,const uint8_t *rgb,int w,int h){
-    Prof prof_frame(P_FRAME);
+    Prof prof_frame(P_FRAME);prefetch_map=false;
     if(w!=640||h!=480)hmm_fail("FT resolution mismatch");
     if(loader_active)loader_finish();
     hmm_audio_tick();
@@ -1472,6 +1482,7 @@ rebuild:
     if(std::getenv("HMM2_MAPDL_STATS"))std::printf("FINALDL words=%u tiled=%d pre=%u post=%u mapw=%u screen=%zu\n",words,int(tiled_retry),before_rehandle,after_rehandle,map_words,draws.size());
 #endif
     // Клод: публикация и новые якоря курсора — без задачи курсора; её DLSWAP мог ещё не сработать, дожидаемся.
+    prefetch_map=ring_frame&&full_map&&!tiled_retry;
     GpuBusy busy;Prof prof_publish(P_PUBLISH);
     wait_swap_locked();
     bool swap=cursor_refresh_pending||copro_unsettled||lastwords!=words||std::memcmp(dl,lastdl,words*4);
@@ -1506,6 +1517,22 @@ rebuild:
      * кадра клеток они держали его слои до конца игры: GateHell (сборка 80, QEMU) — 100+ КиБ PSRAM, и картинке 640×480 не хватило места. */
     Sequence<Draw>().swap(tiles_baked);if(!tiled_retry&&!tiles_out.empty())tiles_forget();
     if(!tiled_retry){Sequence<Draw>().swap(tile_map_draws);tile_map_signature=0;}
+    /* Клод (06.12.2026, сборка 179): медленный кадр — в журнал платы. Если сборка кадра шла от 250 мс, или от прошлого кадра прошла
+     * секунда и больше, а запись слоёв/отсечение/пиксели заняли от 250 мс — две строки: участки (мс при 240 МГц) с прошлого кадра,
+     * ступени повтора переполнения (ручки, интерфейс, окно, склейка, клетки) и чтения SD: игра, атласы сразу, атласы в фоне
+     * (КиБ/мс ожидания). Первые 64 раза. По ним видно, на что ушёл чёрный экран или подвисание, без новой сборки. */
+    {static uint32_t slow_ms,slow_sd[13];static unsigned slow_occ,slow_told;
+     const uint32_t now_ms=hmm_core->millis();uint32_t sd[13];hmm_sd_split(sd);
+     auto d=[&](unsigned id){return unsigned((prof_cycles[id]-slow_prev[id])/240000u);};
+     const unsigned engine_side=d(P_OCCLUDE)+d(P_PIXELS)+d(P_CANVAS)+d(P_COVER)+d(P_OFFER);
+     if(slow_ms&&slow_told<64&&(prepare_ms>=250||(now_ms-slow_ms>=1000&&engine_side>=250))){++slow_told;char m[120];
+        std::snprintf(m,sizeof(m),"HMM2 SLOW f=%u gap=%u prep=%u emit=%u occ=%u cells=%u pix=%u retry=%u%u%u%u%u words=%u",serial,unsigned(now_ms-slow_ms),
+            prepare_ms,d(P_EMIT),d(P_OCCLUDE),d(P_CELLS),d(P_PIXELS),unsigned(handle_retry),unsigned(ui_retry),unsigned(cover_retry),unsigned(merge_retry),
+            unsigned(tiled_retry),words);hmm_log(m);
+        std::snprintf(m,sizeof(m),"HMM2 SLOW2 occn=%u draws=%u g=%u/%u e6=%u/%u bg=%u/%u",occ_calls-slow_occ,unsigned(draws.size()),
+            unsigned((sd[0]-slow_sd[0])>>10),unsigned(sd[1]-slow_sd[1]),unsigned((sd[6]-slow_sd[6])>>10),unsigned(sd[7]-slow_sd[7]),
+            unsigned((sd[9]-slow_sd[9])>>10),unsigned(sd[10]-slow_sd[10]));hmm_log(m);}
+     std::memcpy(slow_prev,prof_cycles,sizeof(slow_prev));slow_ms=now_ms;std::memcpy(slow_sd,sd,sizeof(sd));slow_occ=occ_calls;}
     if(serial==1||serial%100==0){char message[256];std::snprintf(message,sizeof(message),"HMM2 GPU: frame=%u ICN=%u peak=%u LINK=%u Z80_RAMG=%u DL=%u raw_DL=%u prep=%u tx=%u swap=%u cells=%u uploaded=%u live=%u budget=%u limited=%u",serial,unsigned(draws.size()+map_draws.size()),stat_draws_peak,traffic,gpu_upload_bytes,words*4,raw_words*4,prepare_ms,link_ms,unsigned(swap),stat_cells,stat_cell_uploads,stat_live_layers,live_budget,unsigned(tiled_retry));hmm_log(message);stat_cells=stat_cell_uploads=stat_live_layers=stat_draws_peak=0;
         /* Клод: время участков за 100 кадров, мс при 240 МГц (включительно): frame — весь hmm_gpu_frame, emit — интерфейс и карта в DL,
          * parts — сборка частей карты, rehandle — проход ручек, merge — план склейки, cells — клетки CPU, occlude — отсечение, publish —
@@ -1520,8 +1547,8 @@ rebuild:
             ms(P_OFFER),ms(P_RECORD),ms(P_CANVAS),ms(P_COVER),ms(P_PIXELS),ms(P_FILL),ms(P_TILEPREP));
         hmm_log(message);
 #endif
-        std::snprintf(message,sizeof(message),"HMM2 TIME3 body_store=%u background=%u live=%u sprite_build=%u sprite_replay=%u",
-            ms(P_BODY_STORE),ms(P_BACKGROUND),ms(P_LIVE),ms(P_SPRITE_BUILD),ms(P_SPRITE_REPLAY));hmm_log(message);std::memset(prof_cycles,0,sizeof(prof_cycles));
+        std::snprintf(message,sizeof(message),"HMM2 TIME3 body_store=%u background=%u live=%u sprite_build=%u sprite_replay=%u copro=%u pf=%u",
+            ms(P_BODY_STORE),ms(P_BACKGROUND),ms(P_LIVE),ms(P_SPRITE_BUILD),ms(P_SPRITE_REPLAY),ms(P_COPRO),ms(P_PREFETCH));hmm_log(message);std::memset(prof_cycles,0,sizeof(prof_cycles));std::memset(slow_prev,0,sizeof(slow_prev));
         std::snprintf(message,sizeof(message),"HMM2 MOTION camera=%u actor=%u retry=%u handles=%u/%u",ring_camera_reuse,ring_subject_reuse,ring_subject_retry,stat_handles_reuse,stat_handles_full);hmm_log(message);
         ring_camera_reuse=ring_subject_reuse=ring_subject_retry=0;
 #if defined(HMM2_HOST) || defined(HMM2_VERBOSE_GPU)
@@ -1562,6 +1589,58 @@ HMM_SIZE_RENDER void hmm_gpu_warm_sprite(uint32_t key){
             textures.entries[textures.last_entry].pins&=uint8_t(~(1u<<textures.build_slot));
         }
     }
+}
+
+/* Клод (167): предзагрузка атласов карты. После публикации кадра карты шаг берёт из очереди (prefetch_ahead) до PREFETCH_KEYS
+ * ключей; первый атлас, которого нет в RAM_G, уходит фоновым E6, и шаг кончается: один фоновый E6 на кадр. Z80 грузит его, пока
+ * движок считает следующий кадр и пока игра ждёт смену кадра; прежде атлас грузился посреди подготовки того кадра, где он
+ * понадобился, и игра стояла. Ключ кэша и размер — как в texture(), так что кадр потом находит атлас готовым. Новая запись, как у
+ * hmm_gpu_warm_sprite, не закрепляется за кадром; вытеснить её до конца E6 безопасно: все E6 и записи FT идут строго по очереди
+ * (hmm_gfx_settle). Ключ без кадра, с эффектом CPU, больше 32 КиБ или из HMM2.RUS пропускается. */
+extern "C" void hmm_gpu_prefetch_key(uint32_t key){
+    for(unsigned i=prefetch_tail;i!=prefetch_head;++i)if(prefetch_queue[i%PREFETCH_QUEUE]==key)return;
+    if(prefetch_head-prefetch_tail==PREFETCH_QUEUE){++prefetch_tail;++prefetch_count[1];}
+    prefetch_queue[prefetch_head++%PREFETCH_QUEUE]=key;++prefetch_count[0];
+}
+extern "C" void hmm_gpu_prefetch_clear(){prefetch_head=prefetch_tail=0;}
+extern "C" void hmm_gpu_prefetch_stats(unsigned *out){for(unsigned i=0;i<5;i++){out[i]=prefetch_count[i];prefetch_count[i]=0;}}
+namespace {
+/* Клод (167): предзагрузка только в свободное место: свободная запись кэша и сплошной свободный кусок ниже HFT_SMALL_TOP — то,
+ * что hft_cache_get мелкой текстуре даёт без вытеснения. Когда RAM_G полон (плотная карта, диагональная прокрутка на стенде),
+ * предзагрузка вытесняла бы атласы, которые кадрам ещё нужны, и загрузок становилось больше. Тогда ключ пропускается. */
+bool prefetch_room(uint32_t bytes){
+    const unsigned need=(bytes+HFT_PAGE_BYTES-1)/HFT_PAGE_BYTES;
+    if(need>=64||textures.free_low<need)return false;
+    bool entry=false;for(const auto &e:textures.entries)if(!e.valid){entry=true;break;}
+    if(!entry)return false;
+    unsigned run=0;for(unsigned i=0;i<HFT_SMALL_TOP;i++){run=textures.pages[i]?0:run+1;if(run==need)return true;}
+    return false;
+}
+HMM_SIZE_RENDER void prefetch_step(){
+    if(!prefetch_map||loader_active||clip_fifo){prefetch_head=prefetch_tail=0;return;}
+    if(prefetch_tail==prefetch_head)return;
+    Prof prof(P_PREFETCH);
+#ifdef HMM2_HOST
+    if(std::getenv("HMM2_NO_PREFETCH")){prefetch_tail=prefetch_head;return;}
+#endif
+    for(unsigned n=0;n<PREFETCH_KEYS&&prefetch_tail!=prefetch_head;++n){
+        const uint32_t key=prefetch_queue[prefetch_tail++%PREFETCH_QUEUE];
+        // Запись кадра — без объекта спрайта (hmm_resource_peek_ft); кадр с эффектом CPU (flags&2) рисуется не атласом.
+        HmmFtImage r;const uint32_t id=key;
+        if(!hmm_resource_peek_ft(key,r)||(r.flags&2))continue;
+        if(r.bytes>32768||(r.offset&HMM_RU_SOURCE))continue;
+        if(!prefetch_room(r.bytes)){++prefetch_count[1];continue;}
+        uint32_t address;int upload;
+        if(!hft_cache_get(&textures,UINT64_C(0x1000000000000000)|r.offset,r.bytes,&address,&upload))continue;
+        if(!upload){++prefetch_count[2];continue;}
+        textures.entries[textures.last_entry].pins&=uint8_t(~(1u<<textures.build_slot));
+#ifdef HMM2_HOST
+        if(std::getenv("HMM2_PREFETCH_TRACE"))std::printf("PREFETCH frame=%u key=%08x offset=%u bytes=%u\n",serial,unsigned(id),unsigned(r.offset),unsigned(r.bytes));
+#endif
+        gfx_upload(r.offset,address,r.bytes);++prefetch_count[3];prefetch_count[4]+=r.bytes>>10;
+        break;
+    }
+}
 }
 
 #include "hmm_message_fade.inc"

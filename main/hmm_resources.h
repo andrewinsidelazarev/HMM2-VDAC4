@@ -13,6 +13,8 @@ const HmmOpaqueRect *hmm_resource_opaque(uint32_t);
 uint64_t hmm_resource_silhouette(uint32_t);
 const HmmFtImage &hmm_resource_ft(uint32_t,bool);
 const HmmFtImage &hmm_resource_ft(uint32_t key, bool copy, int &width, int &height);
+// Клод (167): атлас кадра без создания объекта спрайта — для предзагрузки; false — кадра нет или он русский.
+bool hmm_resource_peek_ft(uint32_t key,HmmFtImage &out);
 // Клод: подпись поверх кадра (hmm_loading.cpp); nullptr — убрать.
 void hmm_gpu_status(const fheroes2::Image *,int,int,bool);
 void hmm_gpu_status_hold(const fheroes2::Image *,int,int);
@@ -46,6 +48,9 @@ const fheroes2::Image &hmm_resource_get(uint32_t);
 // Codex: подготовка постоянного рабочего набора в полной области на входе в бой.
 bool hmm_resource_warm_allowed();
 void hmm_gpu_warm_sprite(uint32_t);
+// Клод (167): ключ ресурса (группа<<16|кадр) клетки за краем окна — в очередь фоновой загрузки атласов; сброс очереди при смене мира.
+extern "C" void hmm_gpu_prefetch_key(uint32_t);
+extern "C" void hmm_gpu_prefetch_clear();
 // Codex: CPU читает нужный участок большого фона без полного блока пикселей и маски.
 bool hmm_resource_region(uint32_t,int,int,int,int,fheroes2::Image&);
 bool hmm_gpu_offer(const fheroes2::Image&,int,int,fheroes2::Image&,int,int,int,int,bool,bool,const uint8_t* = nullptr);
@@ -60,6 +65,8 @@ bool hmm_gpu_tracked(const fheroes2::Image&);
 bool hmm_gpu_cpu_begin();
 // Клод: затемнение всего экрана слоем FT812 (fadeDisplay, ui_tool.cpp): готовность для участка и альфа чёрного поверх экрана (0 — нет).
 bool hmm_gpu_fade_ready(int x,int y,int w,int h);
+// Клод (177): причина отказа hmm_gpu_fade_ready (биты, см. hmm_canvas.inc) — для журнала затемнения на CPU.
+unsigned hmm_gpu_fade_why(int x,int y,int w,int h);
 void hmm_gpu_fade(uint8_t black);
 void hmm_gpu_cpu_end(bool);
 // Клод: AlphaBlit спрайта ресурса с альфой 1…254 — слой FT812 с COLOR_A (hmm_canvas.inc); false — прежний путь CPU.

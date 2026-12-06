@@ -1,3 +1,6 @@
+#ifdef HMM2_PACKED
+#include "hmm_locale.h"
+#endif
 /* Codex: файловый слой ELF работает без изменений; только удалённый носитель заменён файлом стенда. */
 extern "C" {
 #include "hmm_core.h"
@@ -9,6 +12,8 @@ uint32_t hmm_decode_bytes,hmm_sfx_bytes,hmm_loop_bytes;
 size_t hmm_heap_big_bytes,hmm_heap_big_peak,hmm_heap_big_count,hmm_heap_small_bytes;
 size_t hmm_heap_mid_bytes,hmm_heap_mid_peak;
 unsigned hmm_heap_small_pages(void){return 0;}
+// Клод (178): объём средней кучи для строки MEMR; в нативном стенде её нет.
+size_t hmm_heap_segments_bytes(void){return 0;}
 const zm_core_t *hmm_core;
 }
 #include <cstdio>
@@ -20,6 +25,7 @@ const zm_core_t *hmm_core;
 #include <vector>
 #include <cstdlib>
 #include <cstdarg>
+#include <cstring>
 #include <mutex>
 #include <thread>
 static std::mutex ft_trace_mutex;
@@ -35,12 +41,12 @@ static bool torn_command,torn_fired;static unsigned torn_words;
 void hmm_host_arm_torn_command(){torn_command=true;torn_fired=false;torn_words=0;}
 bool hmm_host_torn_command_fired(){return torn_fired;}
 void hmm_host_fail_next_read(){fail_next_read=true;}
-static FILE *pack,*trace;static std::string folder;static unsigned requests,bytes;
+static FILE *pack,*trace;static std::string folder;static unsigned requests,bytes,rus_requests,rus_bytes;
 static std::vector<uint8_t> catalogue_override;
 // Codex: счётчики реальных чтений для сравнения общего кэша SFX с прежним.
 unsigned hmm_host_read_requests(){return requests;}
 unsigned hmm_host_read_bytes(){return bytes;}
-void hmm_host_trace_frame(unsigned frame){std::lock_guard<std::mutex> guard(ft_trace_mutex);uint32_t h[]={0xffffffffu,1,frame};std::fwrite(h,4,3,trace);std::fflush(trace);if(std::getenv("HMM2_IO_TRACE"))std::printf("HOST IO frame=%u requests=%u bytes=%u\n",frame,requests,bytes);}
+void hmm_host_trace_frame(unsigned frame){std::lock_guard<std::mutex> guard(ft_trace_mutex);uint32_t h[]={0xffffffffu,1,frame};std::fwrite(h,4,3,trace);std::fflush(trace);if(std::getenv("HMM2_IO_TRACE"))std::printf("HOST IO frame=%u requests=%u bytes=%u\n",frame,requests,bytes);if(std::getenv("HMM2_IO_TRACE"))std::printf("HOST RUS frame=%u requests=%u bytes=%u\n",frame,rus_requests,rus_bytes);}
 static int ft_write(uint32_t at,const uint32_t*p,uint32_t n){
     const bool worker=std::this_thread::get_id()!=ft_main_thread;
     if(worker)if(const char *ms=std::getenv("HMM2_PREFETCH_SLOW_MS"))std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(ms)));
@@ -67,7 +73,7 @@ static int ft_write(uint32_t at,const uint32_t*p,uint32_t n){
 static void core_log(const char *format,...){va_list args;va_start(args,format);std::vprintf(format,args);std::puts("");va_end(args);}
 extern "C" void hmm_fail(const char*s){std::fprintf(stderr,"HOST FAIL: %s\n",s);std::fflush(stderr);throw std::runtime_error(s);}
 extern "C" int hmm_exception_pending(void){return std::uncaught_exceptions()!=0;}
-extern "C" void hmm_window_restore_failed(void){hmm_running=0;std::puts("HOST WINDOW RESTORE FAILURE STOPPED SESSION");}
+extern "C" void hmm_window_restore_failed(void){if(!hmm_running)return;hmm_running=0;std::puts("HOST WINDOW RESTORE FAILURE STOPPED SESSION");}
 void hmm_host_files_init(const char*p){folder=p;const char *source=std::getenv("HMM2_HOST_DAT");pack=std::fopen(source?source:"E:/zx/cache/tmp/hmm2_esp/stage1/data/HMM2.DAT","rb");if(!pack)throw std::runtime_error("host pack");std::fseek(pack,0,SEEK_END);hmm_package_size=std::ftell(pack);
     trace=std::fopen((std::filesystem::path(folder).parent_path()/"frames.ft").string().c_str(),"wb");if(!trace)throw std::runtime_error("host trace");static zm_core_t core{};core.ft_write=ft_write;core.ft_read=[](uint32_t a,uint32_t*p)->int{*p=(a==0x3020f8||a==0x3020fc)?command_position:0;return 0;};
     core.millis=[]()->uint32_t{return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());};
@@ -83,6 +89,9 @@ extern "C" size_t hmm_remote_read(uint32_t offset,void *data,size_t size){
     return n;
 }
 extern "C" void hmm_remote_graphics(uint32_t offset,uint32_t address,uint32_t size){
+#ifdef HMM2_PACKED
+    if(offset&HMM_RU_SOURCE){hmm_ru_graphics(offset,address,size);return;}
+#endif
     // Codex: родной стенд проверяет DL; такты Z80 и SPI измеряются совместным стендом.
     uint32_t buffer[1024];
     while(size){unsigned n=size>sizeof(buffer)?sizeof(buffer):size;
@@ -91,6 +100,7 @@ extern "C" void hmm_remote_graphics(uint32_t offset,uint32_t address,uint32_t si
     }
 }
 extern "C" int hmm_fs_call(unsigned op,const char *name,const char *other,uint32_t offset,void *data,unsigned length,uint32_t *size){
+    if(op==1&&!std::strcmp(name,"HMM2.RUS")){++rus_requests;rus_bytes+=length;if(std::getenv("HMM2_RUS_READ_TRACE"))std::printf("RUS_READ offset=%u bytes=%u\n",offset,length);}
     const auto path=std::filesystem::path(folder)/name;std::error_code e;
     if(op==5)return std::filesystem::remove(path,e)&&!e?0:1;
     if(op==4){std::filesystem::rename(path,std::filesystem::path(folder)/other,e);return e?1:0;}

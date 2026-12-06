@@ -15,7 +15,10 @@ static uint32_t entry_count,age;
 #define CACHE_PAGE 32768u
 #define WINDOW 2048u
 #define WINDOW_BASE 16u
-#define WINDOW_MAX WINDOW_BASE
+/* Клод (167): окон столько, сколько влезает в восстановленную память ELF после звука (сжатые данные 166 — 207042 байта: 144 КиБ звука
+ * и до 29 окон), но не больше WINDOW_MAX; не хватило и на WINDOW_BASE — прежние 16 окон из кучи. Повторные чтения FTG (записи кадров,
+ * таблицы) реже уходят на карту. Номер окна в window_index — 16 бит, корзин по-прежнему 2048. */
+#define WINDOW_MAX 28u
 /* Codex: для 16 окон достаточно 2048 корзин; прежние 4096 отнимали ещё 4 КиБ
  * в тесном мире, где измеренный минимум составил 49868 байт. */
 #define WINDOW_INDEX 2048u
@@ -33,7 +36,7 @@ extern int hmm_flag_take(int *flag);
 /* Клод: одна страница длинного чтения и базовые окна в свободном хвосте восстановленной памяти ELF: 64 КиБ PSRAM обратно. На GateHell запас при загрузке был 33 КиБ. */
 static uint8_t base_page[CACHE_PAGE];
 #ifdef HMM2_HOST
-static uint8_t window_base[WINDOW_BASE*WINDOW];
+static uint8_t window_base[WINDOW_MAX*WINDOW];
 #else
 extern unsigned char *hmm_recycled_data(size_t bytes);
 static uint8_t *window_base;
@@ -45,9 +48,19 @@ static uint16_t window_index[WINDOW_INDEX];
 #define SEQ_STREAMS 8u
 static uint32_t seq_next[SEQ_STREAMS];static unsigned seq_at;
 static unsigned window_next,window_ready,window_busy,town_cache;
+#ifdef HMM2_HOST
+static unsigned window_count=WINDOW_MAX;
+#else
+static unsigned window_count=WINDOW_BASE;
+#endif
 static void windows_reset(void){
 #ifndef HMM2_HOST
-    if(!window_base){uint8_t *recycled=hmm_recycled_data(HMM_RECYCLED_AUDIO_BYTES+WINDOW_BASE*WINDOW);window_base=recycled?recycled+HMM_RECYCLED_AUDIO_BYTES:malloc(WINDOW_BASE*WINDOW);if(!window_base)hmm_fail("Window cache memory");}
+    if(!window_base){
+        for(unsigned n=WINDOW_MAX;n>=WINDOW_BASE&&!window_base;n--){uint8_t *recycled=hmm_recycled_data(HMM_RECYCLED_AUDIO_BYTES+n*WINDOW);if(recycled){window_base=recycled+HMM_RECYCLED_AUDIO_BYTES;window_count=n;}}
+        if(!window_base){window_base=malloc(WINDOW_BASE*WINDOW);window_count=WINDOW_BASE;}
+        if(!window_base)hmm_fail("Window cache memory");
+        char line[48];snprintf(line,sizeof(line),"HMM2 FILES windows=%u",window_count);hmm_log(line);
+    }
 #endif
     memset(window_index,0,sizeof(window_index));for(unsigned i=0;i<WINDOW_MAX;i++)window_at[i]=WINDOW_NONE;window_next=0;window_ready=1;}
 // Codex: базовые 32 КиБ остаются в восстановленной памяти ELF весь сеанс.
@@ -71,7 +84,7 @@ static size_t cached_read(hmm_file *sidecar,uint32_t offset,void *dst,size_t cou
         if(slot&&window_at[slot-1]==key)--slot;
         else {
             // Codex: вытеснение только внутри уже выделенной области.
-            if(window_next>=WINDOW_BASE)window_next=0;
+            if(window_next>=window_count)window_next=0;
             /* Клод: окно продолжает одно из недавних чтений — следующие WINDOW_RUN окон идут одним E4. Запрос на плате стоит около 14 мс, а 8 КиБ
              * читаются почти столько же: зацикленные звуки карты шли по 400 запросов на 100 кадров. Чтение вразброс остаётся по одному окну. */
             unsigned run=1,stream=seq_at;
@@ -81,7 +94,7 @@ static size_t cached_read(hmm_file *sidecar,uint32_t offset,void *dst,size_t cou
             if(sidecar&&run<3)run=3;
             if(stream==seq_at)seq_at=(seq_at+1)%SEQ_STREAMS;
             /* Окна одного E4 лежат в памяти подряд: только внутри одного блока кэша. */
-            const unsigned block_left=WINDOW_BASE-window_next;
+            const unsigned block_left=window_count-window_next;
             if(run>block_left)run=block_left;
             if(sidecar&&run>3)run=3; /* FILEX permits at most7680 bytes. */
             if((uint64_t)at+(uint64_t)run*WINDOW>source_size)run=1;

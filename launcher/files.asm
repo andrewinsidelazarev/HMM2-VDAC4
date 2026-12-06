@@ -85,7 +85,7 @@ ServeFile:
         ld hl,CreateName
         call FAT32_CREATE
         jp nz,.error
-        jp .stamp
+        jp .stamp_selected
 .exists:
         ld (PutBuf+5),hl
         ld (PutBuf+7),de
@@ -296,6 +296,11 @@ ServeFile:
         ld hl,FileFx
         call FAT32_FILEX
         jp nz,.error
+.stamp_selected:
+        ; Клод (01.12.2026): после CREATE и MOVE_RENAME драйвер оставляет выбранной новую запись, поэтому время
+        ; ставится без FIND. Прежде здесь шёл поиск имени по каталогу игры: на плате ~170 мс, трижды за сохранение.
+        call FileStampSelected
+        jp .sync
 .stamp:
         ; Codex: время только успешного изменения; сбой RTC не меняет ответ ESP.
         call FileStamp

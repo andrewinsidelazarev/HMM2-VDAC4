@@ -57,7 +57,7 @@ def catalog(path):
     return header, table, entries
 
 
-def prepare(base, maps, clips, out):
+def prepare(base, maps, clips, out, extras=()):
     header, old_table, entries = catalog(base)
     existing = {entry['path']: entry for entry in entries}
     files = [('maps/' + p.name.lower(), p) for p in sorted(maps.iterdir())
@@ -65,6 +65,7 @@ def prepare(base, maps, clips, out):
     if clips:
         files += [('video/' + p.name.lower(), p) for p in sorted(clips.iterdir())
                   if p.is_file() and p.suffix.lower() in ('.smk', '.ogg')]
+    files += [(name, Path(path)) for name, path in extras]
     if not files:
         raise ValueError('Нет файлов кампаний')
     if any(name in existing for name, _ in files) or len({name for name, _ in files}) != len(files):
@@ -79,7 +80,7 @@ def prepare(base, maps, clips, out):
     with (out / 'campaign.append').open('wb') as stream:
         at = size
         for name, path in files:
-            alignment = 512 if name.startswith('video/') else 4
+            alignment = 512 if name.startswith('video/') or name.endswith('.ruft') else 4
             aligned = (at + alignment - 1) & -alignment
             stream.write(bytes(aligned - at))
             length = path.stat().st_size

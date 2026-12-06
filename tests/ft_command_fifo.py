@@ -64,6 +64,8 @@ class CommandFifo:
                 rgb=np.asarray(Image.open(io.BytesIO(avi[start:jpeg_end+2])).convert('RGB'),dtype=np.uint16)
                 raw=(((rgb[:,:,0]>>3)<<11)|((rgb[:,:,1]>>2)<<5)|(rgb[:,:,2]>>3)).astype('<u2').tobytes()
                 assert target+len(raw)<=len(ram) and result+4<=len(ram)
+                if self.writeback:
+                    self.writeback(target,raw);self.writeback(result,bytes(4))
                 ram[target:target+len(raw)]=raw;ram[result:result+4]=bytes(4);self.video_frames+=1
             else:raise AssertionError('Неожиданная команда FIFO '+hex(command))
         return True

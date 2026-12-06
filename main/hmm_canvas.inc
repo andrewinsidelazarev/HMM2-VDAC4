@@ -109,13 +109,15 @@ std::vector<const Image*> writers;
 /* Клод: разбивка времени кадра для журнала платы (строка HMM2 TIME раз в 100 кадров): такты процессора по участкам, включительно
  * (вложенные участки входят и во внешний). Стенд QEMU считает этот код в 2–3 раза быстрее платы (без задержек PSRAM), поэтому
  * мерить нужно на плате. Счётчик тактов Xtensa (CCOUNT) — без изменений ядра; на ПК — часы steady_clock. */
-enum {P_OFFER,P_COVER,P_FILL,P_PIXELS,P_CANVAS,P_FRAME,P_PARTS,P_EMIT,P_REHANDLE,P_MERGE,P_CELLS,P_OCCLUDE,P_PUBLISH,P_RECORD,P_TILEPREP,P_BODY_STORE,P_BACKGROUND,P_LIVE,P_SPRITE_BUILD,P_SPRITE_REPLAY,P_COUNT};
+enum {P_OFFER,P_COVER,P_FILL,P_PIXELS,P_CANVAS,P_FRAME,P_PARTS,P_EMIT,P_REHANDLE,P_MERGE,P_CELLS,P_OCCLUDE,P_PUBLISH,P_RECORD,P_TILEPREP,P_BODY_STORE,P_BACKGROUND,P_LIVE,P_SPRITE_BUILD,P_SPRITE_REPLAY,P_COPRO,P_PREFETCH,P_COUNT};
 #ifdef HMM2_HOST
 inline uint32_t prof_now(){return uint32_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()*6/25);}
 #else
 inline uint32_t prof_now(){uint32_t c;__asm__ __volatile__("rsr.ccount %0":"=r"(c));return c;}
 #endif
 uint64_t prof_cycles[P_COUNT];
+// Клод (179): вызовы occlude — для строки медленного кадра HMM2 SLOW (hmm_gpu.cpp).
+unsigned occ_calls;uint64_t slow_prev[P_COUNT];
 // Codex: счётчики подтверждают, какие быстрые пути действительно работали в замере.
 unsigned stat_merge_full,stat_merge_reuse,stat_handles_full,stat_handles_reuse;
 struct Prof {unsigned id;uint32_t start;explicit Prof(unsigned i):id(i),start(prof_now()){}~Prof(){prof_cycles[id]+=prof_now()-start;}
@@ -813,7 +815,7 @@ HMM_RENDER_NOINLINE void hmm_render_job_cull(void *arg){
 // Codex: геометрия считается без копирования shared_ptr и без выделений на core0.
 // Игровой поток заранее разрешает метаданные, а пока идёт расчёт — готовит звук.
 void occlude(Sequence<Draw> &draws){
-    Prof prof(P_OCCLUDE);
+    Prof prof(P_OCCLUDE);++occ_calls;
     if(draws.empty())return;
     auto &rects=cull_rects;rects.clear();rects.resize(draws.size());
     for(size_t i=0;i<draws.size();++i){const auto &d=draws[i];auto &r=rects[i];
@@ -906,6 +908,11 @@ void flush(const Image &im,Canvas &c){
     cover(c,d.r,!im.singleLayer());c.draws.push_back(std::move(d));changed(c);c.writing=false;c.pending={};
     compact(im,c);
 }
+/* Клод (05.12.2026, сборка 177): флаг materializing снимается и при исключении. Прежде он ставился и снимался двумя строками вокруг
+ * im.image() и raster(); bad_alloc между ними (графика его ловит и продолжает) оставлял флаг поднятым навсегда: hmm_gpu_pixels молчал,
+ * окна не шли слоями, а затемнение экрана (hmm_gpu_fade_ready) уходило на CPU с буфером 640×480. На плате 05.12 (176) такое затемнение
+ * перед боем не получило 307200 байт, игра упала. В обычном ходе поведение прежнее: после участка флаг снят. */
+struct MaterialOff {~MaterialOff(){materializing=false;}};
 Canvas &canvas(const Image &im){
     Prof prof(P_CANVAS);
     auto found=canvases.find(&im);
@@ -915,7 +922,7 @@ Canvas &canvas(const Image &im){
     Draw d;d.r=bounds(im);
     if(hmm_resource_id(im,id)){d.resource=id;d.opaque=im.singleLayer();}
     else if(!im.empty()&&im._hmmPeek()){
-        materializing=true;const uint8_t *p=im.image();materializing=false;
+        const uint8_t *p;{MaterialOff off;materializing=true;p=im.image();}
         d.bitmap=capture_pixels(im,p,d.r);d.opaque=im.singleLayer();
     }else {d.fill=true;d.mask=im.singleLayer()?0:1;d.opaque=im.singleLayer();}
     if(d.r.w&&d.r.h)c.draws.push_back(std::move(d));
@@ -1179,7 +1186,7 @@ HMM_SIZE_RENDER void hmm_gpu_pixels(const fheroes2::Image &im,uint8_t *p,bool wr
         std::printf("%c",10);std::fflush(stdout);
     }
 #endif
-    materializing=true;raster(im,c,p,r);materializing=false;
+    {MaterialOff off;materializing=true;raster(im,c,p,r);}
     if(write){c.pending=r;c.writing=true;c.pixels=p;writers.push_back(&im);}
 }
 HMM_SIZE_RENDER void hmm_gpu_touch(fheroes2::Image &im,int x,int y,int w,int h){
@@ -1214,6 +1221,10 @@ bool hmm_gpu_layer_target(const fheroes2::Image &out){return ready&&!materializi
 // Клод: участок чисто процессорной работы над временными изображениями — перехваты GPU в нём молчат (как при растеризации).
 bool hmm_gpu_cpu_begin(){const bool saved=materializing;materializing=true;return saved;}
 bool hmm_gpu_fade_ready(int x,int y,int w,int h){return ready&&!materializing&&x<=0&&y<=0&&x+w>=640&&y+h>=480&&canvases.find(&fheroes2::Display::instance())!=canvases.end();}
+// Клод (177): почему затемнение не идёт слоями FT812 — для журнала (ui_tool.cpp): 1 нет GPU, 2 идёт работа CPU, 4 не весь экран, 8 у экрана нет списка слоёв.
+unsigned hmm_gpu_fade_why(int x,int y,int w,int h){
+    return (ready?0u:1u)|(materializing?2u:0u)|((x<=0&&y<=0&&x+w>=640&&y+h>=480)?0u:4u)|(canvases.find(&fheroes2::Display::instance())!=canvases.end()?0u:8u);
+}
 void hmm_gpu_cpu_end(bool saved){materializing=saved;}
 // Клод: кадр ролика — непрозрачный слой fill+raw; растеризатор CPU видит его заливкой, а DL рисует битмап.
 HMM_SIZE_RENDER void hmm_gpu_clip_draw(fheroes2::Image &im,int x,int y,int w,int h,unsigned slot){
@@ -1561,7 +1572,13 @@ HMM_SIZE_RENDER static void gpu_memory(unsigned *lists,unsigned *draw_bytes,unsi
         if(item.first->_hmmPeek())p+=size_t(item.first->width())*item.first->height()*(item.first->singleLayer()?1:2);}
     for(const auto &w:bitmaps)if(auto x=w.lock())b+=x->pixels.capacity()+sizeof(Bitmap);
     if(quiet){
-        char m[48];std::snprintf(m,sizeof(m),"HMM2 MEMR mid=%u/%u",unsigned(hmm_heap_mid_bytes),unsigned(hmm_heap_mid_peak));hmm_log(m);
+        // Клод (178): seg= — объём средней кучи вместе с подаренными отрезками, КиБ. top= — изображение с самым длинным списком слоёв
+        // (ширина x высота / слоёв, порог чистки): в бою Unreal NG список слоёв рос ~50 КБ за минуту автобоя — видно, чей.
+        const Image *top=nullptr;size_t top_draws=0,top_at=0;
+        for(const auto &item:canvases)if(item.second.draws.size()>top_draws){top=item.first;top_draws=item.second.draws.size();top_at=item.second.compact_at;}
+        char m[112];std::snprintf(m,sizeof(m),"HMM2 MEMR mid=%u/%u seg=%u top=%dx%d/%u/%u map=%u",unsigned(hmm_heap_mid_bytes),unsigned(hmm_heap_mid_peak),
+            unsigned(hmm_heap_segments_bytes()>>10),top?int(top->width()):0,top?int(top->height()):0,unsigned(top_draws),unsigned(top_at),
+            unsigned(map_draws.size()));hmm_log(m);
     }
     *lists=unsigned(canvases.size());*draw_bytes=unsigned(d);*bitmap_bytes=unsigned(b);*pixel_bytes=unsigned(p);
 }

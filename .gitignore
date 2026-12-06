@@ -88,3 +88,6 @@
 **/HMM2.RUS
 **/HMM2.RUFT
 **/HMM2.SUB
+
+# FAT32 driver fixes by its author, applied to e728390 for the loader
+!/launcher/fat32_driver_e728390.diff

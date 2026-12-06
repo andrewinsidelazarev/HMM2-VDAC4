@@ -48,7 +48,17 @@ static unsigned town_depth;
 static std::unique_ptr<uint8_t[]> arena;
 constexpr size_t extra_limit=256*1024,base_pages=limit/page_size;
 static uint8_t *extra,*cache_region,*world_arena;
-static size_t scratch_end;
+// Клод (178): строк HMM2 SPILL за текущий мир (StoredSprite::image).
+static unsigned spill_reports;
+/* Клод (06.12.2026, сборка 178): арена спрайтов мира (384 КиБ) — отдельный блок ядра, не часть cache_region (петли 240 КиБ +
+ * распаковщик). По отказу malloc сначала отдаются петли с распаковщиком, арена — только последней ступенью: в ней хвост для
+ * запросов от 300 КиБ (hmm_scratch_take). На плате 05–06.12 (176, 177) область отдавалась целиком, и полноэкранный спрайт
+ * 307200 Б уходил в раздробленную кучу (largest~294757) — игра падала в начале боя. */
+static uint8_t *arena_region;
+/* Клод (06.12.2026, сборка 178): окно запроса от 64 КиБ внутри арены спрайтов — любое место без закреплённых кадров, а не только
+ * хвост. Страницы окна помечены занятыми в used, поэтому поиск и вытеснение их не трогают; сжатие арены обходит окно как
+ * закреплённый блок. scratch_pages — 0, если окна нет. */
+static size_t scratch_first,scratch_pages;
 constexpr size_t sprite_pages=(limit+extra_limit)/page_size,background_limit=240*1024;
 static uint8_t *background;
 static unsigned background_bytes,background_generation;
@@ -58,13 +68,22 @@ extern "C" void *hmm_audio_idle_region(unsigned*,unsigned*);
 // запрос окна 32768 упал при 124636 свободных. После плана мира оба блока постоянные.
 constexpr unsigned decode_window=32768,decode_bytes=decode_window+7168;
 static uint8_t *decode_region;
+// Клод (176): идёт распаковка кадра (StoredSprite::decode): приёмник может лежать в арене, а страницы уже заняты без pixels.
+// Пока счётчик не ноль, область мира по отказу malloc не отдаётся (hmm_world_cache_rescue).
+static unsigned decoding;
 voidpf decode_alloc(voidpf,uInt count,uInt width){
     const size_t n=size_t(count)*width;
     if(!decode_region)return std::calloc(count,width);
     if(n==decode_window)return decode_region;
     return n<=decode_bytes-decode_window?decode_region+decode_window:nullptr;
 }
-void decode_free(voidpf,voidpf p){if(!decode_region||uintptr_t(p)<uintptr_t(decode_region)||uintptr_t(p)>=uintptr_t(decode_region)+decode_bytes)std::free(p);}
+// Клод (176): идёт сжатие сохранения: его zlib живёт в области распаковщика (save_alloc) от hmm_save_plan до deflateEnd.
+// Состояние deflate выделяется первым (начало области) и освобождается последним — по нему признак и снимается.
+static bool save_active;
+void decode_free(voidpf,voidpf p){
+    if(save_active&&p==decode_region)save_active=false;
+    if(!decode_region||uintptr_t(p)<uintptr_t(decode_region)||uintptr_t(p)>=uintptr_t(decode_region)+decode_bytes)std::free(p);
+}
 // Codex: сохранение не рисует кадры. Его zlib временно использует ту же область;
 // окно сжатия 4 КиБ и memLevel=5 требуют меньше 40 КиБ, формат SAV остаётся zlib.
 static unsigned save_used;
@@ -73,7 +92,7 @@ voidpf save_alloc(voidpf,uInt count,uInt width){
     if(aligned>decode_bytes-save_used)return nullptr;
     auto *p=decode_region+save_used;save_used+=aligned;std::memset(p,0,n);return p;
 }
-extern "C" void hmm_save_plan(z_stream *z){if(decode_region){save_used=0;z->zalloc=save_alloc;z->zfree=decode_free;}}
+extern "C" void hmm_save_plan(z_stream *z){if(decode_region){save_used=0;save_active=true;z->zalloc=save_alloc;z->zfree=decode_free;}}
 static uint8_t used[sprite_pages+background_limit/page_size];
 class StoredSprite;
 // Клод: все загруженные спрайты — хеш-таблица по ключу (группа<<16|номер), открытая адресация.
@@ -122,7 +141,7 @@ template<class F> static void each_sprite(F f){if(table)for(unsigned i=0;i<(1u<<
 // Клод: первый свободный отрезок need страниц в одной арене (отрезок не переходит из основной в добавку); иначе ~0.
 static size_t free_run(size_t need,bool bg=false){
     const bool borrowed=bg&&background;
-    const size_t end=borrowed?sprite_pages+background_bytes/page_size:scratch_end?scratch_end:extra?sprite_pages:base_pages;size_t run=0;
+    const size_t end=borrowed?sprite_pages+background_bytes/page_size:extra?sprite_pages:base_pages;size_t run=0;
     for(size_t scan=borrowed?sprite_pages:0;scan<end;scan++){if(scan==base_pages&&!world_arena)run=0;run=used[scan]?0:run+1;if(run==need)return scan+1-need;}
     return ~size_t(0);
 }
@@ -137,14 +156,16 @@ static void release_region(Region &r){std::memset(used+r.first,0,r.pages);r.page
 // Перед вытеснением сдвигаем незакреплённые блоки, сохраняя указатели текущей операции.
 static void compact_cached_pages(bool bg){
     const bool borrowed=bg&&background;
-    const size_t begin=borrowed?sprite_pages:0,end=borrowed?sprite_pages+background_bytes/page_size:scratch_end?scratch_end:extra?sprite_pages:base_pages;
+    const size_t begin=borrowed?sprite_pages:0,end=borrowed?sprite_pages+background_bytes/page_size:extra?sprite_pages:base_pages;
     size_t scan=begin,dest=begin;
     while(scan<end){
         StoredSprite *sprite=nullptr;Region *region=nullptr;size_t first=end,pages=0;
         each_sprite([&](StoredSprite *p){if(p->pixels&&p->pages&&p->pages!=menu_pages&&p->first>=scan&&p->first<first){sprite=p;first=p->first;pages=p->pages;}});
         for(auto &r:regions)if(r.pages&&r.first>=scan&&r.first<first){sprite=nullptr;region=&r;first=r.first;pages=r.pages;}
+        // Клод (178): окно запроса — как закреплённый блок: на месте, и ничего не сдвигается поверх него.
+        if(scratch_pages&&!borrowed&&scratch_first>=scan&&scratch_first<first){sprite=nullptr;region=nullptr;first=scratch_first;pages=scratch_pages;}
         if(!pages)break;
-        if((sprite&&sprite->pin==epoch)||(region&&region->busy))dest=first;
+        if((sprite&&sprite->pin==epoch)||(region&&region->busy)||(!sprite&&!region))dest=first;
         if(!world_arena&&first>=base_pages&&dest<base_pages)dest=base_pages;
         if(dest<first){
             auto *data=page_address(dest);std::memmove(data,page_address(first),pages*page_size);
@@ -158,7 +179,7 @@ static void compact_cached_pages(bool bg){
 static size_t cache_run(size_t need,bool bg=false){
     size_t at=free_run(need,bg);if(at!=~size_t(0))return at;
     const bool borrowed=bg&&background;
-    const size_t begin=borrowed?sprite_pages:0,end=borrowed?sprite_pages+background_bytes/page_size:scratch_end?scratch_end:extra?sprite_pages:base_pages;
+    const size_t begin=borrowed?sprite_pages:0,end=borrowed?sprite_pages+background_bytes/page_size:extra?sprite_pages:base_pages;
     size_t free=0;for(size_t i=begin;i<end;++i)free+=!used[i];
     if(free>=need){compact_cached_pages(bg);at=free_run(need,bg);}
     return at;
@@ -206,18 +227,28 @@ static size_t sprite_run(size_t need){
 // Codex: полный CPU-снимок 307200 байт не ищет новый кусок раздробленной кучи.
 // На время снимка занимает хвост непрерывной арены спрайтов; закреплённые данные
 // не вытесняются. После free вся прежняя ёмкость кэша снова доступна без malloc.
+// Клод (178): окно — самое верхнее место нужной длины без закреплённых кадров и занятых участков (прежде только хвост: один
+// закреплённый кадр в хвосте — и полноэкранный спрайт шёл в кучу). Кадры и участки внутри окна отпускаются.
 extern "C" void *hmm_scratch_take(size_t n){
-    if(!world_arena||scratch_end||n>limit+extra_limit-64*1024)return nullptr;
-    const size_t keep=(limit+extra_limit-n)/page_size;
-    bool pinned=false;
-    each_sprite([&](StoredSprite *p){if(p->pixels&&p->pages&&p->pages!=menu_pages&&p->first<sprite_pages&&p->first+p->pages>keep&&depth&&p->pin==epoch)pinned=true;});
-    for(const auto &r:regions)if(r.pages&&r.busy&&r.first<sprite_pages&&r.first+r.pages>keep)pinned=true;
-    if(pinned)return nullptr;
-    each_sprite([&](StoredSprite *p){if(p->pixels&&p->pages&&p->pages!=menu_pages&&p->first<sprite_pages&&p->first+p->pages>keep)p->release();});
-    for(auto &r:regions)if(r.pages&&r.first<sprite_pages&&r.first+r.pages>keep)release_region(r);
-    scratch_end=keep;return world_arena+keep*page_size;
+    if(!world_arena||scratch_pages||n>limit+extra_limit-64*1024)return nullptr;
+    const size_t need=(n+page_size-1)/page_size;
+    struct Span {size_t first,end;} held[64];unsigned count=0;bool overflow=false;
+    auto hold=[&](size_t first,size_t pages){if(count<64)held[count++]={first,first+pages};else overflow=true;};
+    each_sprite([&](StoredSprite *p){if(p->pixels&&p->pages&&p->pages!=menu_pages&&p->first<sprite_pages&&depth&&p->pin==epoch)hold(p->first,p->pages);});
+    for(const auto &r:regions)if(r.pages&&r.busy&&r.first<sprite_pages)hold(r.first,r.pages);
+    if(overflow)return nullptr;
+    size_t at=~size_t(0);
+    for(size_t s=sprite_pages-need+1;s-->0;){
+        bool clear=true;for(unsigned i=0;i<count&&clear;++i)clear=held[i].end<=s||held[i].first>=s+need;
+        if(clear){at=s;break;}
+    }
+    if(at==~size_t(0))return nullptr;
+    each_sprite([&](StoredSprite *p){if(p->pixels&&p->pages&&p->pages!=menu_pages&&p->first<sprite_pages&&p->first<at+need&&p->first+p->pages>at)p->release();});
+    for(auto &r:regions)if(r.pages&&r.first<sprite_pages&&r.first<at+need&&r.first+r.pages>at)release_region(r);
+    std::memset(used+at,1,need);scratch_first=at;scratch_pages=need;
+    return world_arena+at*page_size;
 }
-extern "C" void hmm_scratch_give(){scratch_end=0;}
+extern "C" void hmm_scratch_give(){if(scratch_pages)std::memset(used+scratch_first,0,scratch_pages);scratch_pages=0;}
 static void *extra_alloc(size_t n){
 #ifdef HMM2_HOST
     return std::malloc(n);
@@ -241,8 +272,10 @@ static StoredSprite *find_sprite(uint32_t key){
 static void add_sprite(StoredSprite *sprite){
     // Заполнение не выше половины; при росте все записи раскладываются заново.
     if(!table||(table_count+1)*2>(1u<<table_bits)){
-        StoredSprite **old=table;const unsigned old_size=table?1u<<table_bits:0;
-        table_bits=table?table_bits+1:10;table=new StoredSprite*[1u<<table_bits]();table_count=0;
+        // Клод (176): новая таблица выделяется до смены table_bits: отказ malloc внутри new зовёт сброс кэшей, а each_sprite обходил
+        // старую таблицу по новому размеру — чтение за её концом.
+        StoredSprite **old=table;const unsigned old_size=table?1u<<table_bits:0,bits=table?table_bits+1:10;
+        auto **grown=new StoredSprite*[1u<<bits]();table=grown;table_bits=bits;table_count=0;
         for(unsigned i=0;i<old_size;++i)if(old[i])add_sprite(old[i]);
         delete[] old;
     }
@@ -270,7 +303,7 @@ const uint8_t *StoredSprite::image()const{
     if(!rec.w||!rec.h)return nullptr;
     if(pixels&&pages&&pages!=menu_pages&&first>=sprite_pages)refresh_background();
     if(!depth)++epoch;pin=epoch;stamp=++age;
-    if(!pixels&&refresh_background()&&world_arena&&!scratch_end)hmm_warm_battle_group(id>>16,(rec.ft[0].flags&2)!=0);
+    if(!pixels&&refresh_background()&&world_arena&&!scratch_pages)hmm_warm_battle_group(id>>16,(rec.ft[0].flags&2)!=0);
     if(!pixels&&menu_decode_enabled)cache_menu();
     if(!pixels){
         // Codex: арена нужна только для операций, требующих точных CPU-пикселей.
@@ -281,7 +314,15 @@ const uint8_t *StoredSprite::image()const{
         const size_t bytes= this->bytes();
 
         const size_t need=(bytes+page_size-1)/page_size;
-        if(bytes>limit){spill.reset(new uint8_t[bytes]);pages=0;spilled.push_back(this);}
+        // Клод (178): кто просит CPU-пиксели мимо арены (больше её или арена занята) — первые восемь за мир, с адресами вызова
+        // (ra_lookup.py). На плате 06.12 (177) такой запрос, 307200 Б, уронил игру в начале боя, а вызывающего журнал не назвал.
+        const auto spill_report=[&](int why){if(spill_reports>=8)return;++spill_reports;char m[160];
+            std::snprintf(m,sizeof(m),"HMM2 SPILL icn=%u frame=%u %dx%d bytes=%u tight=%d why=%d ra=%p %p %p anchor=%p",unsigned(id>>16),
+                unsigned(id&65535),int(rec.w),int(rec.h),unsigned(bytes),world_arena?0:1,why,__builtin_return_address(0),
+                __builtin_return_address(1),__builtin_return_address(2),(void*)&std::malloc);hmm_log(m);};
+        if(bytes>limit){
+            spill_report(1);
+            spill.reset(new uint8_t[bytes]);pages=0;spilled.push_back(this);}
         else{
             const size_t at=sprite_run(need);
             if(at!=~size_t(0)){first=at;pages=need;std::memset(used+first,1,pages);}
@@ -292,6 +333,7 @@ const uint8_t *StoredSprite::image()const{
 #endif
                 // Codex: закреплённый кадр может разделить арену на два коротких
                 // свободных отрезка. Временный буфер живёт только до конца примитива.
+                spill_report(2);
                 spill.reset(new uint8_t[bytes]);pages=0;spilled.push_back(this);
             }
         }
@@ -330,6 +372,7 @@ static bool decode_band(const StoredSprite &s,uint8_t *dst,int x,int y,int w,int
     return true;
 }
 void StoredSprite::decode(uint8_t *dst,int x,int y,int w,int h)const{
+    struct Decoding {Decoding(){++decoding;}~Decoding(){--decoding;}} scope;
     hmm_decode_bytes+=uint32_t(w)*uint32_t(h)*(rec.single?1u:2u);
 #ifdef HMM2_HOST
     if(std::getenv("HMM2_DECODE_TRACE"))std::printf("DECODE group=%u frame=%u bytes=%zu roi=%d,%d,%d,%d\n",id>>16,id&65535,bytes(),x,y,w,h);
@@ -384,8 +427,16 @@ const fheroes2::Sprite &get(unsigned group,uint32_t index){
     auto *image=new StoredSprite(r,key);add_sprite(image);return *image;
 }
 }
-void hmm_cache_enter(){if(!depth++)++epoch;}
-void hmm_cache_leave(){if(depth&&!--depth){for(auto *p:spilled)if(p->spill)p->release();spilled.clear();if(world_arena&&!scratch_end)hmm_warm_battle_pending();}}
+// Клод (176): отдача области мира отложена отказом malloc посреди операции (hmm_world_cache_rescue).
+static volatile bool world_rescue_wanted;
+extern "C" unsigned hmm_world_cache_rescue();
+// Клод (176): отложенная отдача — в начале следующей внешней операции: прежняя кончилась целиком (и hmm_gpu_leave тоже, HmmImagePins
+// зовёт его после hmm_cache_leave), а новая ещё ничего не взяла. Новая эпоха и так снимает закрепление кадров, взятых вне операций.
+void hmm_cache_enter(){
+    if(!depth&&world_rescue_wanted&&!scratch_pages&&!decoding&&!save_active){++epoch;hmm_world_cache_rescue();}
+    if(!depth++)++epoch;
+}
+void hmm_cache_leave(){if(depth&&!--depth){for(auto *p:spilled)if(p->spill)p->release();spilled.clear();if(world_arena&&!scratch_pages)hmm_warm_battle_pending();}}
 /* Codex: при давлении на кучу освобождаем только пиксели вне текущей операции; ссылки Sprite сохраняются. */
 extern "C" void hmm_gpu_history_reset();
 extern "C" void hmm_gpu_trim_unused();
@@ -446,6 +497,15 @@ void hmm_resource_town_cache(bool enable){
 extern "C" void hmm_files_plan(void*,unsigned);
 extern "C" void hmm_audio_plan(void*,unsigned);
 extern "C" void hmm_heap_plan();
+/* Клод (06.12.2026, сборка 178): ступени спасения дарят свои области средней куче (hmm_heap.c), а не ядру; распаковщик после
+ * первой ступени — блок той же кучи (hmm_heap_quiet: без ступеней спасения, зовётся изнутри malloc). cache_in_heap — освобождать
+ * его free(), а не ядру. */
+#ifndef HMM2_HOST
+extern "C" int hmm_heap_donate(void*,size_t);
+extern "C" void hmm_heap_world_end();
+extern "C" void *hmm_heap_quiet(size_t);
+#endif
+static bool cache_in_heap;
 // Codex: один план после загрузки мира. Измеренный пик петель 236894 байта;
 // рабочие спрайты Alteris занимают до 345458 байт вместе с основной ареной.
 // Из первоначальных 128 КиБ DAT 40 КиБ отданы zlib, 88 КиБ — средним блокам кучи.
@@ -455,32 +515,120 @@ extern "C" void hmm_audio_pool(int);
 static bool world_fresh;
 bool hmm_world_take_fresh(){const bool fresh=world_fresh;world_fresh=false;return fresh;}
 static bool plan_pending=true;
+// Клод (176): кэш ресурсов принадлежит потоку игры; область мира по отказу malloc отдаёт только он (не задача курсора и не звук).
+static uintptr_t game_thread;
+static uintptr_t current_thread(){
+#ifdef HMM2_HOST
+    return 1;
+#else
+    uintptr_t id;__asm__ volatile("rur.threadptr %0":"=a"(id));return id;
+#endif
+}
 extern "C" void hmm_memory_plan(){
-    if(!plan_pending)return;plan_pending=false;
+    if(!plan_pending)return;plan_pending=false;game_thread=current_thread();
+    /* Клод (178): первое исключение заставляет libgcc отсортировать таблицу FDE модуля — malloc на ~21 КБ одним куском. В Unreal NG
+     * (тест 178b) первым был bad_alloc при раздробленной куче: сортировка не получила памяти, и каждый шаг раскрутки снова звал
+     * malloc со всеми ступенями спасения. Бросаем одно исключение здесь, пока память цела; таблица живёт до выгрузки модуля. */
+    spill_reports=0;
+    static bool unwind_ready;
+    if(!unwind_ready){unwind_ready=true;try{throw 0;}catch(int){}}
 #ifndef HMM2_HOST
     hmm_heap_plan();
 #endif
-    constexpr unsigned loops=240*1024,full=limit+extra_limit+loops+decode_bytes;
-    unsigned bytes=full,loop_bytes=loops;
+    constexpr unsigned loops=240*1024,arena_bytes=limit+extra_limit,full=arena_bytes+loops+decode_bytes;
+    unsigned bytes=loops+decode_bytes,loop_bytes=loops;
     void *probe=extra_alloc(full+384*1024);
     // Codex: GateHell с 256 КиБ петель исчерпал бюджет (19640 при 18160 свободных).
     // Codex: тесный мир сохраняет общий бюджет 128 КиБ: 40 КиБ распаковщика
     // и отдельные 88 КиБ средних блоков. Петли читаются штатными окнами DAT.
-    if(probe)extra_free(probe);else {bytes=decode_bytes;loop_bytes=0;}
+    if(probe){extra_free(probe);arena_region=static_cast<uint8_t*>(extra_alloc(arena_bytes));}
+    // Клод (178): арена — первым блоком, петли с распаковщиком — вторым, сразу за ней.
+    if(!arena_region){bytes=decode_bytes;loop_bytes=0;}
     cache_region=static_cast<uint8_t*>(extra_alloc(bytes));
+    if(!cache_region&&arena_region){extra_free(arena_region);arena_region=nullptr;bytes=decode_bytes;loop_bytes=0;cache_region=static_cast<uint8_t*>(extra_alloc(bytes));}
     if(cache_region){
         hmm_audio_plan(cache_region,loop_bytes);
         decode_region=cache_region+bytes-decode_bytes;
-        if(bytes==full){
+        if(arena_region){
             each_sprite([](StoredSprite *p){if(p->pixels)p->release();});
             for(auto &r:regions)release_region(r);
-            arena.reset();world_arena=cache_region+loops;extra=world_arena+limit;
+            arena.reset();world_arena=arena_region;extra=world_arena+limit;
         }
     }
     hmm_audio_pool(1);
     report_memory("plan");
 }
-extern "C" void hmm_cache_last_resort(){report_memory("last");}
+// Клод (176): на плате 05.12 отказы в конце боя шли десятками (графика ловит bad_alloc и обходит), каждый писал строку и вытеснял
+// из кольца журнала полезное. Теперь первые четыре.
+extern "C" void hmm_cache_last_resort(){static unsigned reports;if(reports<4){++reports;report_memory("last");}}
+/* Клод (05.12.2026, сборка 176): второй этап по отказу malloc, после области звуков (hmm_audio_pool_rescue). Плата 05.12, сборка 175:
+ * область звуков отдана в 587 с, второй бой съел и её; в конце боя свободно ~120 КБ PSRAM (минимум 19 КБ), окно итогов
+ * (SURDRBKG 204 КБ, WINLOSE 291 КБ процессорных пикселей) не поместилось, после 33 отказов bad_alloc дошёл до main.
+ * Постоянная область мира (петли 240 КиБ + арена спрайтов 384 КиБ + распаковщик 39 КиБ, hmm_memory_plan) отдаётся ядру целиком,
+ * и мир дальше живёт как тесный: арена 128 КиБ из кучи при первом чтении пикселей, петли страницами, распаковщик — свои 39 КиБ.
+ * Нельзя, если кадр арены или фона закреплён текущей операцией (pin==epoch, его указатель на руках), занят участок фона,
+ * идёт распаковка или взят снимок в хвосте арены, если зовёт не поток игры и если задача звука не отпустила петли.
+ * Незакреплённые кадры арена и так вытесняет и сдвигает (evict_sprite, compact_cached_pages), их указатели не хранятся.
+ * Следующий мир снова получает полную область своим планом. Возвращает число отданных байт. */
+extern "C" int hmm_audio_loops_rescue();
+/* Клод (06.12.2026, сборка 178): ступени по очереди, каждый вызов отдаёт первую ещё не отданную:
+ * 1) петли звуков с распаковщиком (cache_region, 279 КиБ), арена остаётся — запросы от 300 КиБ по-прежнему берут её хвост;
+ *    вместе с петлями уходит банк фона (hmm_audio_idle_region), его кадры и участки отпускаются;
+ * 2) арена спрайтов (384 КиБ) — прежний тесный режим 176: дальше арена 128 КиБ из кучи при первом чтении пикселей.
+ * Распаковщик после первой ступени получает свои 39 КиБ. Отложенная отдача (world_rescue_wanted) повторяет ту же ступень. */
+extern "C" unsigned hmm_world_cache_rescue(){
+    const bool loops_held=cache_region&&decode_region!=cache_region;
+    if(!loops_held&&!arena_region){world_rescue_wanted=false;return 0;}
+    // Чужой поток кэш не обходит: отдаёт поток игры в начале своей следующей операции.
+    const bool own=current_thread()==game_thread;
+    bool pinned=!own||decoding||save_active||(!loops_held&&scratch_pages);
+    if(own){
+        // Ступень 1 трогает только банк фона, ступень 2 — арену.
+        each_sprite([&](const StoredSprite *p){if(p->pages&&p->pages!=menu_pages&&p->pin==epoch&&(p->first>=sprite_pages)==loops_held)pinned=true;});
+        for(const auto &r:regions)if(r.pages&&r.busy&&(r.first>=sprite_pages)==loops_held)pinned=true;
+    }
+    // Закреплено — отдаём в начале следующей операции (hmm_cache_enter), этот запрос остаётся без памяти.
+    if(pinned){world_rescue_wanted=true;static unsigned reports;if(own&&reports<4){++reports;hmm_log(loops_held?"HMM2 HEAP rescue: world loops pinned, deferred":"HMM2 HEAP rescue: sprite arena pinned, deferred");}return 0;}
+    world_rescue_wanted=false;
+    char m[96];
+    if(loops_held){
+        // Задача звука не ответила — попробуем ещё в начале следующих операций, не больше восьми раз (каждая попытка ждёт до 200 мс).
+        if(!hmm_audio_loops_rescue()){static unsigned retries;if(++retries<8)world_rescue_wanted=true;return 0;}
+        each_sprite([](StoredSprite *p){if(p->pages&&p->pages!=menu_pages&&p->first>=sprite_pages)p->release();});
+        for(auto &r:regions)if(r.pages&&r.first>=sprite_pages)release_region(r);
+        std::memset(used+sprite_pages,0,sizeof(used)-sprite_pages);
+        background=nullptr;background_bytes=0;background_migrate=false;
+        constexpr unsigned freed=240*1024+decode_bytes;
+        decode_region=nullptr;
+#ifdef HMM2_HOST
+        extra_free(cache_region);cache_region=static_cast<uint8_t*>(extra_alloc(decode_bytes));
+        const char *where="released";
+#else
+        const bool kept=hmm_heap_donate(cache_region,freed);
+        if(!kept)extra_free(cache_region);
+        cache_region=static_cast<uint8_t*>(hmm_heap_quiet(decode_bytes));cache_in_heap=cache_region!=nullptr;
+        const char *where=kept?"to medium heap":"released";
+#endif
+        decode_region=cache_region;
+        std::snprintf(m,sizeof(m),"HMM2 HEAP rescue: world loops %u %s, sprite arena kept",freed,where);hmm_log(m);
+        return freed;
+    }
+    each_sprite([](StoredSprite *p){if(p->pages&&p->pages!=menu_pages)p->release();});
+    for(auto &r:regions)if(r.pages)release_region(r);
+    std::memset(used,0,sizeof(used));
+    background=nullptr;background_bytes=0;background_migrate=false;
+    constexpr unsigned freed=limit+extra_limit;
+    world_arena=extra=nullptr;
+#ifdef HMM2_HOST
+    extra_free(arena_region);const char *where="released";
+#else
+    const bool kept=hmm_heap_donate(arena_region,freed);if(!kept)extra_free(arena_region);
+    const char *where=kept?"to medium heap":"released";
+#endif
+    arena_region=nullptr;
+    std::snprintf(m,sizeof(m),"HMM2 HEAP rescue: sprite arena %u %s",freed,where);hmm_log(m);
+    return freed;
+}
 void hmm_release_for_world(){
     plan_pending=true;world_fresh=true;hmm_audio_pool(0);
     hmm_gpu_release_pixels();
@@ -492,7 +640,13 @@ void hmm_release_for_world(){
     // 128 КиБ нужны загрузчику регионов GateHell; после загрузки новый план
     // выделяет свою область, а тесный мир получает арену при первом чтении.
     arena.reset();
-    extra=decode_region=world_arena=nullptr;scratch_end=0;extra_free(cache_region);cache_region=nullptr;
+    hmm_scratch_give();extra=decode_region=world_arena=nullptr;
+    if(cache_in_heap)std::free(cache_region);else extra_free(cache_region);
+    cache_region=nullptr;cache_in_heap=false;
+    if(arena_region)extra_free(arena_region);arena_region=nullptr;
+#ifndef HMM2_HOST
+    hmm_heap_world_end();
+#endif
     report_memory("load");
 }
 unsigned hmm_resource_flags(const fheroes2::Image &im){return static_cast<const StoredSprite&>(im).rec.ft[0].flags;}
@@ -558,6 +712,20 @@ const HmmFtImage &hmm_resource_ft(uint32_t key, bool copy, int &width, int &heig
     width = sprite.width();
     height = sprite.height();
     return static_cast<const StoredSprite &>(sprite).rec.ft[copy ? 1 : 0];
+}
+/* Клод (167): атлас кадра для предзагрузки (hmm_gpu.cpp, prefetch_step) без создания StoredSprite. get() оставляет объект спрайта
+ * в таблице навсегда, а очередь предзагрузки перебирает и кадры, которые карта может так и не показать: в QEMU таблица
+ * от этого росла (минимум PSRAM −21 КиБ). Здесь запись кадра читается теми же окнами HMM2.FTG и в таблицу не попадает.
+ * Только обычные группы: русские кадры и номера вне группы — false. */
+bool hmm_resource_peek_ft(uint32_t key,HmmFtImage &out){
+    const unsigned group=key>>16,index=key&65535;
+    if(const auto *found=find_sprite(key)){out=found->rec.ft[0];return out.bytes!=0;}
+    if(group&HMM_RU_GROUP)return false;
+    open();
+    if(group>=sizeof(groups)/sizeof(*groups)||index>=groups[group].count)return false;
+    Record r;read(groups[group].offset+index*sizeof(r),&r,sizeof(r));
+    if(!r.ft[0].bytes)return false;
+    out=r.ft[0];out.offset+=file_base;return true;
 }
 const HmmOpaqueRect *hmm_resource_opaque(uint32_t key){return static_cast<const StoredSprite&>(get(key>>16,key&65535)).rec.opaque;}
 uint64_t hmm_resource_silhouette(uint32_t key){const auto &r=static_cast<const StoredSprite&>(get(key>>16,key&65535)).rec;return uint64_t(r.silhouette[1])<<32|r.silhouette[0];}

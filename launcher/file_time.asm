@@ -1,17 +1,19 @@
 ; Codex: время изменения FAT из Gluk RTC; буфер ответа ESP и часы/NVRAM не меняются.
+; Клод (01.12.2026): FileStamp зовётся теперь только после усечения (FILEX op 3): файл выбирается заново по имени.
+; После CREATE и MOVE_RENAME — FileStampSelected, без FIND: драйвер оставляет выбранной новую запись (проверено тестом
+; test_loader_stamp на цепочке сохранения, в том числе с заменой существующего имени).
 FileStamp:
         call FileClock
         ret c
         ld hl,FileName
-        ld a,(FileOp)
-        cp 4
-        jr nz,.find
-        ld hl,OtherName
-.find:
-        ; Codex: MOVE сбрасывает выбор; после усечения тоже выбираем файл заново.
         call FAT32_FIND
         ret c
         ret z
+        jr FileStampSelected.metadata
+FileStampSelected:
+        call FileClock
+        ret c
+.metadata:
         ld hl,FileTimeFx
         ; Codex: метаданные вспомогательны; основной результат и штатный SYNC сохраняются.
         jp FAT32_FILEX

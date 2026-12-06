@@ -610,6 +610,7 @@ extern "C" HMM_MESSAGE_FN void hmm_gpu_frame(const uint8_t *pixels,const uint8_t
     else {
         if(!message_fades.empty())message_fades.back()->scene.clear();
         hmm_gpu_scene_frame(pixels,rgb,w,h);
+        prefetch_step();
     }
 }
 

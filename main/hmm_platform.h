@@ -28,6 +28,8 @@ size_t hmm_package_read(uint32_t offset,void *dst,size_t count);
 size_t hmm_file_cached_read(hmm_file *file,uint32_t offset,void *dst,size_t count);
 void hmm_input_init(void);
 uint32_t hmm_input_polled(void);
+/* Клод (170): 1 — задача курсора сразу показывает часы (запись сохранения), 0 — обычные правила. */
+void hmm_gpu_wait_cursor(int on);
 void hmm_loading_mouse(int *x,int *y);
 int hmm_mouse_next(int *dx,int *dy,int *wheel,int *buttons,int *x,int *y,uint32_t *when);
 void hmm_mouse_position(int *x,int *y);

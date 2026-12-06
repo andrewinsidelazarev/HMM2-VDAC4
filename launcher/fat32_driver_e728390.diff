@@ -1,0 +1,966 @@
+diff --git a/ports/sdzc.asm b/ports/sdzc.asm
+index 2eee0e4..c0d5da1 100644
+--- a/ports/sdzc.asm
++++ b/ports/sdzc.asm
+@@ -10,6 +10,11 @@ PORT_TABLE:
+ ; важнее).
+ SD_CRC_CHECK:
+         DB 1
++; #3909: необязательный вход записи серии секторов (JP, за ним метка #25).
++; Драйвер зовёт его для двух и более секторов подряд; порт без этих байтов
++; пишет посекторно, как прежде. DE:HL=LBA, BC=буфер, A=секторов (2..255).
++        JP SD_WRITE_MULTI
++        DB #25
+ SD_DATA EQU #0057
+ SD_CONF EQU #0077
+ SD_ERROR_TIMEOUT EQU #E1
+@@ -222,6 +227,7 @@ SD_WRITE:
+         ; «Принято» и конец занятости не подтверждают программирование
+         ; сектора: его ошибку карта сообщает только в статусе (CMD13, R2).
+         ; Прежде такая запись считалась удачной.
++SD_WRITE_STATUS:
+         LD A,13,DE,0,HL,0
+         CALL SD_COMMAND
+         JR C,SD_FAILED
+@@ -295,9 +301,23 @@ SD_COMMAND:
+ .ready:
+         OR A
+         RET
++; Маркер остановки многоблочной записи, байт паузы и конец занятости.
++SD_STOP:
++        LD BC,SD_DATA,A,#FD
++        OUT (C),A
++        LD A,#FF
++        OUT (C),A
++; Конец занятости карты (#FF): после записи блока, после маркера остановки и
++; перед каждой командой. Предел — 12 × 65 536 опросов по 52 такта, около 3 с
++; на 14 МГц, как предел записи SD в Linux (drivers/mmc/core/core.c): карта
++; SDHC заявляет занятость до 250 мс, но спецификация советует хосту ждать
++; больше 500 мс. Прежде — 65 536 опросов, 0,24 с на 14 МГц: медленная карта
++; во время внутренней уборки получала ложный тайм-аут #E1. Портит E.
+ SD_WAIT_READY:
+-        LD HL,0
+         LD BC,SD_DATA
++        LD E,12
++.outer:
++        LD HL,0
+ .loop:
+         IN A,(C)
+         CP #FF
+@@ -305,6 +325,9 @@ SD_WAIT_READY:
+         DEC HL
+         LD A,H:OR L
+         JR NZ,.loop
++        DEC E
++        JR NZ,.outer
++.timeout:
+         LD A,SD_ERROR_TIMEOUT
+         SCF
+         RET
+@@ -321,12 +344,53 @@ SD_WAIT_TOKEN:
+         DEC HL
+         LD A,H:OR L
+         JR NZ,.loop
+-        LD A,SD_ERROR_TIMEOUT
+-        SCF
+-        RET
++        JR SD_WAIT_READY.timeout
+ .ready:
+         OR A
+         RET
++; Серия из A секторов подряд с LBA DE:HL из буфера BC одной командой CMD25:
++; на каждый блок — маркер #FC, 512 байт, CRC, ответ «принято» и конец
++; занятости; в конце — маркер остановки #FD и статус CMD13. Прежде каждый
++; сектор шёл своей CMD24 со своим ожиданием программирования и своей CMD13.
++; Отказ блока — маркер остановки и ошибка; блоки до него на носителе.
++SD_WRITE_MULTI:
++        LD (SD_COUNT),A
++        CALL SD_ADDRESS
++        RET C
++        LD A,25
++        CALL SD_COMMAND
++        JP C,SD_FAILED
++        OR A
++        JP NZ,SD_BAD_REPLY
++.block:
++        LD BC,SD_DATA,A,#FC
++        OUT (C),A
++        LD HL,(SD_BUFFER)
++        OTIR
++        OTIR
++        LD (SD_BUFFER),HL
++        LD A,#FF
++        OUT (C),A
++        OUT (C),A
++        CALL SD_WAIT_TOKEN
++        JR C,.stop
++        AND #1F
++        CP 5
++        LD A,SD_ERROR_REPLY
++        JR NZ,.stop
++        CALL SD_WAIT_READY
++        JR C,.stop
++        LD HL,SD_COUNT
++        DEC (HL)
++        JR NZ,.block
++        CALL SD_STOP
++        JP C,SD_FAILED
++        JP SD_WRITE_STATUS
++.stop:
++        PUSH AF
++        CALL SD_STOP
++        POP AF
++        JP SD_FAILED
+ ; CRC16-CCITT (x^16+x^12+x^5+1, начальное 0) 512 байт по HL — как у
+ ; блока данных SD. Выход: DE. Разрушает AF, BC, HL. Конец буфера — по
+ ; адресу (самоизменение сравнений): младший байт снова прежний, старший +2.
+@@ -364,6 +428,7 @@ SD_BLOCK_ADDRESS: DB 0
+ SD_V2: DB 0
+ SD_MMC: DB 0
+ SD_COMMAND_BYTE: DB 0
++SD_COUNT: DB 0
+ 
+ ; Таблица CRC16 по старшему байту: T[i] = CRC от i<<8 (8 сдвигов), страницы
+ ; старших и младших байтов подряд. Считается ассемблером.
+diff --git a/src/block_io.asm b/src/block_io.asm
+index 6631acd..c2d029b 100644
+--- a/src/block_io.asm
++++ b/src/block_io.asm
+@@ -6,6 +6,7 @@ DRIVER_BIND:
+         LD (BLOCK_UNIT),A
+         LD DE,BLOCK_CALLBACKS,BC,8
+         LDIR
++        CALL WDOS_EXT.BIND_SERIES        ; необязательный вход записи серии порта
+         LD HL,WDOS.DRVR,DE,WDOS.DRVR+1,BC,WDOS.RECCAT+3-WDOS.DRVR
+         LD (HL),0
+         LDIR
+@@ -55,6 +56,10 @@ BLOCK_READ:
+         JR BLOCK_LINEAR
+ BLOCK_WRITE:
+         PUSH DE
++        CP 2:JR C,.each
++        LD DE,(WDOS_EXT.BLOCK_RUN_CALL+1)
++        INC D:DEC D:JP NZ,WDOS_EXT.BLOCK_WRITE_RUN
++.each:
+         LD DE,(BLOCK_CALLBACKS+4)
+ BLOCK_LINEAR:
+         PUSH AF
+diff --git a/src/core32.asm b/src/core32.asm
+index 11454e7..a649437 100644
+--- a/src/core32.asm
++++ b/src/core32.asm
+@@ -89,8 +89,8 @@ NXMR    LD A,(EOC):CP 1:SBC A,A:RET Z
+         POP DE
+ NxMR    JP 0
+ 
+-RMFL    LD C,32-11:ADD HL,BC:JP NXFL
+-RMFL1   LD C,32:ADD HL,BC:JP NXFL
++RMFL    LD C,32-11:ADD HL,BC:JR NXFL
++RMFL1   LD C,32:ADD HL,BC:JR NXFL
+ NXTETY
+ 
+         PUSH DE
+@@ -214,7 +214,6 @@ FIND_IO_ERROR:
+         LD A,#FF
+         SCF
+         RET
+-        DS SFN_EXTENSION_START+26-$,0
+ 
+ SFN_EXTENSION_TRIM:
+  DUP 3
+@@ -294,8 +293,6 @@ TENTRY
+         RET
+ APPEND  CALL_WDOS_EXTENSION WDOS_EXT.ID_APPEND_BYTES
+         RET
+-        NOP
+-        NOP
+ Z0      RET
+ 
+ GLSTCAT
+@@ -331,7 +328,8 @@ SAVE512 PUSH HL
+         LD HL,SAFE_SDDSE
+         LD (NW0+1),HL
+         POP HL
+-        JP LOAD512
++        ASSERT $ == LOAD512, SAVE512 проходит в LOAD512 - между ними ничего не вставлять
++        ; дальше — LOAD512 (прежде «JP LOAD512» на следующий же байт)
+ 
+ LOAD512
+ 
+@@ -405,24 +403,17 @@ SRHFC
+         CALL WDOS_EXT.NEXT_FREE_FAT_SECTOR
+         RET C
+ 
+-; Каждый слот — CHECK_FREE_SCAN_LIMIT: кластер за областью данных тома не
+-; выдаётся (последний сектор FAT держит слоты за концом данных).
+-FC      CALL WDOS_EXT.CHECK_FREE_SCAN_LIMIT
++; Записи сектора FAT от курсора проверяет SCAN_FREE_SECTOR одним вызовом —
++; до ближайшей границы: конец сектора, конец области данных, после перехода
++; к кластеру 2 — начало поиска (как WC с 2026-10-11). Прежде здесь каждый
++; слот проходил CHECK_FREE_SCAN_LIMIT, около 750 тактов на запись. Z —
++; свободная (HL — за ней, CADE:CAHL — её номер): FOUND_CHECK перечитывает
++; сектор со сверкой CRC, если при поиске он прочитан без неё; NZ — сектор или
++; данные кончились; CF=1 — места нет.
++FC      CALL WDOS_EXT.SCAN_FREE_SECTOR
+         RET C
+-        LD A,(HL):INC HL
+-        OR (HL):INC HL
+-        OR (HL):INC HL
+-        OR (HL):INC HL:JR Z,GETZE
+-
+-        EX DE,HL
+-        LD HL,CAHL
+-        INC (HL):JR NZ,AGA:INC HL
+-        INC (HL):JR NZ,AGA:INC HL
+-        INC (HL):JR NZ,AGA:INC HL
+-        INC (HL)
+-AGA     EX DE,HL
+-        LD A,H:CP high SECBE:JR C,FC
+-        JR SRHFC                        ; следующий сектор FAT
++        JP Z,WDOS_EXT.FOUND_CHECK
++        JR SRHFC                        ; следующий сектор FAT; за данными — к 2
+ GETZE   EXX
+         LD HL,(CAHL),DE,(CADE)
+         PUSH HL:LD HL,CAHL:CALL INC4b
+@@ -513,12 +504,14 @@ SHDFL   CALL WDOS_EXT.DIR_STREAM_OPEN
+ ; затиралась, записи чужих файлов пропадали. Теперь — выход с ошибкой
+ ; носителя (A=#FF) до любой записи.
+ NXDCL   LD HL,LOBU,B,1:CALL LOAD512
+-        JP C,SVHDFL_READ_ERROR
+-        LD HL,LOBU,DE,32,B,16
+-        XOR A
+-FIEL    CP (HL):JP Z,FELD
+-        ADD HL,DE
+-        DJNZ FIEL
++        JR C,SVHDFL_READ_ERROR
++        ; Место в секторе — FREE_SLOT_RUN: серия удалённых записей (#E5)
++        ; нужной длины до конца каталога, иначе конец каталога (первая запись
++        ; с нулём); на продолжении записи — начало сектора. Найдено — Z, HL на
++        ; месте — FELD. Прежде новые записи всегда дописывались в конец, и
++        ; каталог рос от каждого создания и переименования.
++        CALL WDOS_EXT.FREE_SLOT_RUN
++        JR Z,FELD
+ ; Свободного места нет: не конец цепочки — читать дальше; конец — продлить
+ ; каталог (DIR_GROW): не дальше 4096 секторов. Полон или нет места — A=16,
+ ; отказ чтения FAT при поиске — A=#FF. DIR_GROW зовётся без шлюза: шлюз
+@@ -572,7 +565,7 @@ FIIL    CALL WDOS_EXT.DIR_GROW
+         ; Поток — на начало нового кластера (тот же GIPAG уже прошёл выше).
+         LD HL,BUTS
+         CALL GIPAG
+-        JP NXDCL
++        JR NXDCL
+ 
+ SVHDFL_ZERO_IO_ERROR:
+         POP DE,HL
+@@ -581,21 +574,65 @@ SVHDFL_READ_ERROR:
+ 
+ IEL     LD A,16:OR A:RET
+ 
++; Записи новой записи — от последней LFN-записи к короткой, с HL (место от
++; FREE_SLOT_RUN): в серию удалённых, в конец каталога или, на продолжении, с
++; начала сектора. Все легли — DIR_END. Сектор кончился раньше — записать его,
++; и остаток — с начала следующего (FREE_SLOT_RUN, режим 1): прежде здесь был
++; новый поиск места, и остаток длинного имени уходил в серию удалённых после
++; старых записей (имя не находилось) или вставал перед ними без нового нуля
++; (записи за прежним концом каталога оживали).
+ FELD    EX DE,HL
+         LD HL,(CGDE)
+ VYG     LD BC,32:LDIR
+         LD BC,0-64:ADD HL,BC
+-        LD A,H:CP high NXTBM:JR C,FFLD
++        LD A,H:CP high NXTBM:JR C,DIR_END
+ 
+         LD A,E:OR A:JR NZ,VYG
+         BIT 0,D:JR NZ,VYG
+         LD (CGDE),HL
+         CALL FFld
+         RET NZ
++        INC A:LD (WDOS_EXT.DIR_MODE+1),A        ; продолжение (FFld: A=0)
+         JP FIIL
+ 
++; DIR_END: все записи легли, DE — за последней. В серию удалённых (режим 2)
++; — только записать сектор: за серией живые записи (прежде — отдельная копия
++; цикла VYG, REUSE_SLOTS). Иначе маркер конца (0) сразу за записями.
++; Последняя легла в последний слот сектора — маркер нужен в первом слоте
++; следующего сектора каталога, если цепочка не кончилась (EOC=0) и там не
++; ноль: за прежним маркером могли остаться старые записи. Прежде FFLD писал
++; этот ноль за буфер сектора — в LOBU2, а в следующий сектор не писал ничего.
++; Порядок — чтобы отказ до записи сектора с записью ничего не менял в каталоге:
++; следующий сектор читается в LOBU2 (поиск SRHDRN держал там предыдущий сектор
++; — после ENTREZ он не нужен), ноль в него пишется (STAMP) раньше, чем сектор
++; с записью (за прежним маркером всё свободно, лёг ноль или нет — каталог
++; прежний). Сначала (2026-12-05) сектор с записью писался первым, и отказ
++; чтения следующего приходил уже после неё: FILEX MOVE оставлял и прежнюю
++; запись (две на одну цепочку), RENAME сообщал отказ выполненного
++; переименования, за новой записью оживали старые (Codex). LLHL после этого
++; выхода — следующий сектор (после SVHDFL его никто не читает без поиска).
++; LOAD512 оставляет HL за сектором (L=0).
++DIR_END:
++        LD A,(WDOS_EXT.DIR_MODE+1):CP 2:JR Z,FFld
++        LD A,D:CP high LOBE:JR NZ,FFLD          ; маркер в этом же секторе
++        LD A,(EOC):OR A:JR NZ,FFld              ; сектор — последний в цепочке
++        LD HL,(LLHL),DE,(LLHL+2)
++        PUSH HL,DE                              ; сектор с записью
++        LD HL,LOBU2,B,1:CALL LOAD512
++        JR C,SVHDFL_ZERO_IO_ERROR               ; POP — и A=#FF
++        LD H,high LOBU2
++        LD A,(HL):OR A:JR Z,.record             ; маркер уже есть
++        LD (HL),0
++        CALL STAMP                              ; LLHL — следующий сектор
++        JR NZ,SVHDFL_ZERO_IO_ERROR
++.record:
++        POP DE,HL
++        JR FFLD_AT                              ; сектор с записью — последним
++        ASSERT low LOBU2 == 0 && low LOBE == 0, DIR_END ждёт LOBU2 и LOBE с начала страницы
++
+ FFLD    XOR A:LD (DE),A
+ FFld    LD HL,(LLHL),DE,(LLHL+2)
++FFLD_AT:
+         CALL PROZ
+         LD HL,LOBU
+         LD A,1:CALL SAFE_SDDSE
+@@ -623,17 +660,15 @@ ENTREZ
+         JP Z,ENnvl
+         CALL_WDOS_EXTENSION WDOS_EXT.ID_REFINE_NAME_CLASSIFICATION
+ 
+-        LD B,11,HL,ENTRY
+-SNCC    LD A,(HL):OR A:JR Z,LONG
+-        CALL SNCEN:JR Z,LONG
+-        CALL CAPS_SV:JR Z,LONG
+-        CALL ACS:LD (HL),A
+-        INC HL:DJNZ SNCC
++        ; Без LFN — по правилу Windows: корректное 8.3, имя и расширение
++        ; каждое в одном регистре (прежде LFN — для любой заглавной буквы).
++        CALL WDOS_EXT.SFN_CASE_RULE
++        JR NZ,LONG
+ 
+         LD HL,ENTRY
+         LD DE,NXTBM
+         PUSH DE:LD BC,33:LDIR
+-        LD HL,NXTBU:CALL SRHDRN:LD A,4
++        LD HL,NXTBU:CALL NAME_TAKEN:LD A,4
+         POP HL:RET NZ
+         XOR A
+         RET
+@@ -709,10 +744,20 @@ CRC     LD (HL),0:INC HL
+ 
+         PUSH HL
+         LD HL,NXTBU
+-        CALL SRHDRN:LD A,3
++        CALL NAME_TAKEN:LD A,3
+         POP HL:RET NZ
+         XOR A
+         RET
++; Занято ли имя NXTBU (ENTREZ): как SRHDRN, NZ — есть. MOVE_RENAME только что
++; искал имя назначения без разбора типа и не нашёл (ENTREZ_NAME_FREE) —
++; второй проход по каталогу не нужен.
++NAME_TAKEN:
++        LD A,(ENTREZ_NAME_FREE):OR A
++        JP Z,SRHDRN
++        XOR A                                   ; Z — нет
++        RET
++ENTREZ_NAME_FREE:
++        DB 0
+ INDEX   LD B,3
+ XED     LD A,(HL):CP #39:JR C,DEX
+         LD (HL),#30:DEC HL:DJNZ XED
+@@ -928,7 +973,6 @@ DLSG
+ 
+         LD DE,LOBU,BC,4:LDIR
+         CALL_WDOS_EXTENSION WDOS_EXT.ID_NOTE_FREED_CHAIN
+-        DS 5,0
+ LWT     LD HL,(LOBU),DE,(LOBU+2)
+         LD A,D:OR E,H,L:RET Z
+         CALL WDOS_EXT.CLASSIFY_DATA     ; за томом или корень — порча
+@@ -1446,7 +1490,6 @@ NER     OR A:JP NZ,FHDD
+ 
+         CALL_WDOS_EXTENSION WDOS_EXT.ID_LOAD_FREE_HINT
+         JP NZ,FHDD                      ; в томе нет области данных — неверный BPB
+-        DS 1,0
+ 
+         CALL TOS
+         RET
+diff --git a/src/extension.asm b/src/extension.asm
+index 8683cdc..d020945 100644
+--- a/src/extension.asm
++++ b/src/extension.asm
+@@ -7,7 +7,7 @@ ENTRY_TABLE:
+         JP READ_SECTORS
+         JP STREAM_IO_ERROR
+         JP INIT_FREE_SCAN
+-        JP CHECK_FREE_SCAN_LIMIT
++        JP SCAN_FREE_SECTOR
+         JP NEXT_FREE_FAT_SECTOR
+         JP FAT_SECTOR_IN_RANGE
+         JP POSITION_FAT_READ
+@@ -1344,16 +1344,13 @@ LOAD_FREE_HINT:
+         JR NZ,.done
+         LD HL,(@WDOS.LOBU+492),DE,(@WDOS.LOBU+494)
+         CALL VALIDATE_FREE_HINT
+-        JR NZ,.done
+-        LD (@WDOS.CAHL),HL
+-        LD (@WDOS.CADE),DE
+-        CALL @WDOS.CURIT
+-        JR C,.done
+-        LD A,(HL):INC HL
+-        OR (HL):INC HL
+-        OR (HL):INC HL
+-        OR (HL):JR NZ,.done
+-        LD HL,(@WDOS.CAHL),DE,(@WDOS.CADE)
++        JR NZ,.done                             ; вне тома (#FFFFFFFF и т. п.) — холодная
++        ; Поиск начинается с подсказки FSInfo, даже если её кластер занят (next
++        ; fit): драйвер, как и Windows, пишет туда последний выделенный кластер.
++        ; Прежде занятая подсказка отвергалась, и после каждого монтирования
++        ; поиск шёл от холодной точки на 15/16 тома. На карте с одиночной дырой
++        ; там первый кластер файла брался сразу, а за вторым поиск проходил
++        ; длинную занятую полосу (сохранение HMM2: 4,4 с).
+         LD (@WDOS.FSTFRC),HL
+         LD (@WDOS.FSTFRC+2),DE
+ .done:
+@@ -1399,18 +1396,16 @@ SAVE_NEXT_FREE_HINT:
+         POP HL,DE,BC,AF
+         RET
+ 
+-; Начало DLSG: голова освобождаемой цепочки — подсказка поиска, только если это
+-; допустимый кластер данных (прежде сюда попадал и отвергнутый затем кластер 1,
+-; и поиск места сразу заявлял «места нет»); затем таблица цепочки корня для
+-; CLASSIFY_DATA — до первой правки SECBU.
++; Начало DLSG: таблица цепочки корня для CLASSIFY_DATA — до первой правки
++; SECBU. Подсказка поиска на голову освобождаемой цепочки больше не
++; переводится: выделение идёт только вперёд от последнего выделенного кластера
++; (next fit, как подсказка FSInfo). Голова удаляемого файла часто лежит в
++; одиночной дыре перед длинной занятой полосой: от неё следующий файл брал
++; первый кластер, а за вторым проходил всю полосу. Освобождённое место снова
++; идёт в дело после перехода поиска к кластеру 2.
+ NOTE_FREED_CHAIN:
+         LD HL,(@WDOS.LOBU),DE,(@WDOS.LOBU+2)
+         LD A,D:OR E:OR H:OR L:RET Z
+-        CALL VALIDATE_FREE_HINT
+-        JR NZ,.root
+-        LD (@WDOS.FSTFRC),HL
+-        LD (@WDOS.FSTFRC+2),DE
+-.root:
+         JP ROOT_SETUP
+ 
+ POSITION_FAT_INDEX:
+@@ -1487,32 +1482,130 @@ INIT_FREE_SCAN:
+         LD (FREE_SCAN_IO_FAILED),A               ; отказов чтения FAT ещё не было
+         RET
+ 
+-; Слот курсора CAHL перед проверкой (FC ядра). Кластер вне области данных
+-; тома (последний сектор FAT держит слоты за её концом, испорченная подсказка)
+-; не выдаётся: переход к кластеру 2 (NEXT_FREE_FAT_SECTOR.wrap) — тогда HL —
+-; его слот. Обход замкнулся (после перехода курсор дошёл до начала поиска) —
+-; CF=1, места нет. HL — слот, сохраняется; портит A, BC, DE.
+-CHECK_FREE_SCAN_LIMIT:
+-        PUSH HL
++; Свободная запись FAT в загруженном секторе (FC ядра): от HL (запись кластера
++; CADE:CAHL) до ближайшей границы — конца сектора, конца области данных и,
++; после перехода к кластеру 2, кластера, с которого начат поиск. Перенесено из
++; WC Improved (SCAN_FREE_SECTOR, 2026-10-11): прежде FC звал на каждую запись
++; CHECK_FREE_SCAN_LIMIT, около 750 тактов; плотный цикл — около 72 тактов.
++; Последний сектор FAT может держать нулевые записи за концом данных — это не
++; кластеры: граница данных проверяется до цикла. HL — внутри SECBU, записей до
++; конца сектора не ноль (FC зовут SRHFC, AMM при H < high SECBE и FOUND_CHECK).
++; Выход: Z — свободная: HL — за ней, CADE:CAHL — её номер; NZ, CF=0 — сектор
++; или данные кончились, курсор — за последней проверенной: SRHFC читает
++; следующий сектор, за данными — переход к кластеру 2; CF=1 — полный оборот.
++; Портит AF, BC, DE.
++SCAN_FREE_SECTOR:
++        PUSH HL                                 ; запись курсора
+         LD HL,(@WDOS.CAHL),DE,(@WDOS.CADE)
+         CALL VALIDATE_FREE_HINT
+-        JR Z,.valid
++        JR NZ,.next                             ; курсор за данными — к 2 в SRHFC
++        POP DE
++        PUSH DE
++        LD HL,@WDOS.SECBE                       ; C — записей до конца сектора
++        OR A:SBC HL,DE
++        SRL H:RR L:SRL H:RR L
++        LD C,L
++        LD HL,(FAT_DATA_CLUSTER_LIMIT),DE,(FAT_DATA_CLUSTER_LIMIT+2)
++        CALL .left                              ; не дальше конца данных
++        LD A,(@WDOS.DUBA):OR A:JR Z,.count
++        LD HL,(@WDOS.DABC),DE,(@WDOS.DAHL)
++        CALL .left                              ; после перехода — не дальше начала
++        LD A,C:OR A:JR Z,.full                  ; курсор на начале: оборот
++.count:
+         POP HL
+-        JP NEXT_FREE_FAT_SECTOR.wrap
+-.valid:
+-        LD A,(@WDOS.DUBA):OR A:JR Z,.more
+-        LD DE,(@WDOS.DABC)
+-        OR A:SBC HL,DE:JR NZ,.more
+-        LD HL,(@WDOS.CADE),DE,(@WDOS.DAHL)
+-        OR A:SBC HL,DE:JR NZ,.more
++        LD B,C
++.entry:
++        LD A,(HL):INC HL:OR (HL):INC HL:OR (HL):INC HL:OR (HL):INC HL
++        JR Z,.found
++        DJNZ .entry
++        LD A,C                                  ; все заняты: курсор — за ними
++        CALL .advance
++        OR 1                                    ; NZ, CF=0
++        RET
++.found:
++        LD A,C:SUB B                            ; её номер от курсора
++        CALL .advance
++        XOR A                                   ; Z, CF=0
++        RET
++.full:
+         POP HL
+         SCF
+         RET
+-.more:
++.next:
+         POP HL
+-        OR A
++        OR 1
++        RET
++; C = min(C, DE:HL − CADE:CAHL). Граница не ниже курсора: данные — по
++; VALIDATE_FREE_HINT, начало поиска — после перехода от 2.
++.left:
++        PUSH BC
++        LD BC,(@WDOS.CAHL):OR A:SBC HL,BC
++        EX DE,HL
++        LD BC,(@WDOS.CADE):SBC HL,BC            ; HL — старшее слово, DE — младшее
++        POP BC
++        RET C
++        LD A,H:OR L:OR D:RET NZ                 ; не меньше 256 — C как есть
++        LD A,E:CP C:RET NC
++        LD C,E
++        RET
++; CADE:CAHL += A. HL сохраняется.
++.advance:
++        PUSH HL
++        LD E,A:LD D,0
++        LD HL,(@WDOS.CAHL):ADD HL,DE:LD (@WDOS.CAHL),HL
++        JR NC,.advanced
++        LD HL,(@WDOS.CADE):INC HL:LD (@WDOS.CADE),HL
++.advanced:
++        POP HL
++        RET
++
++; Свободная запись найдена (FC: HL — за ней, CADE:CAHL — её номер). Если сектор
++; при поиске прочитан без сверки CRC (SCAN_READ), он перечитывается со сверкой
++; и запись проверяется снова: свободна — GETZE; занята (искажённое чтение
++; показало её свободной) — поиск дальше; отказ чтения — как отказ при поиске
++; (FREE_SCAN_IO_FAILED, CF=1). Так FAT пишется только из сектора, прочитанного
++; со сверкой: запись цепочки (GENFC) и её освобождение (DLSG) тоже начинают со
++; своего CURIT.
++FOUND_CHECK:
++        LD A,(SCAN_UNVERIFIED):OR A:JP Z,@WDOS.GETZE
++        XOR A:LD (SCAN_UNVERIFIED),A
++        LD HL,(@WDOS.CAHL),DE,(@WDOS.CADE)
++        CALL @WDOS.CURIT
++        JR C,NEXT_FREE_FAT_SECTOR.failed
++        LD A,(HL):INC HL
++        OR (HL):INC HL
++        OR (HL):INC HL
++        OR (HL):INC HL:JP Z,@WDOS.GETZE
++        LD A,1:CALL SCAN_FREE_SECTOR.advance    ; занята: дальше
++        LD A,H:CP high @WDOS.SECBE:JP C,@WDOS.FC
++        JP @WDOS.SRHFC
++
++; Чтение сектора FAT при поиске свободного кластера: CURIT без сверки CRC16
++; порта SD-ZC (байт PORT_CRC_FLAG). Сверка — около 40 тысяч тактов на сектор,
++; больше всего остального поиска. Если она была включена, сектор помечается
++; непроверенным (SCAN_UNVERIFIED): найденную в нём запись FOUND_CHECK примет
++; только после чтения со сверкой. DIR_CHAIN_READ снимается, чтобы CHAIN_VALUE
++; не взял этот сектор из SECBU — в том числе после выхода «места
++; нет», когда в SECBU остаётся последний непроверенный сектор. Искажённое
++; чтение может лишь скрыть свободный кластер, занятый не выдаётся. Вход и
++; выход — как у CURIT (DE:HL — кластер; HL — его запись, CF — отказ).
++SCAN_READ:
++        LD A,(PORT_CRC_FLAG)
++        LD (SCAN_UNVERIFIED),A
++        OR A:JP Z,@WDOS.CURIT                   ; сверка и так выключена
++        XOR A:LD (PORT_CRC_FLAG),A
++        CALL @WDOS.CURIT
++        PUSH AF
++        LD A,(SCAN_UNVERIFIED):LD (PORT_CRC_FLAG),A
++        XOR A:LD (DIR_CHAIN_READ),A
++        POP AF
+         RET
+ 
++; Байт порта SD-ZC (ports/sdzc.asm, SD_CRC_CHECK): 1 — сверять CRC16
++; прочитанных секторов, 0 — нет. Другой порт должен держать здесь такой же
++; байт данных: поиск свободного кластера выключает его на время чтения FAT.
++PORT_CRC_FLAG   EQU #3908
++
+ ; Сектор FAT курсора CAHL (SRHFC ядра): HL — слот курсора, CF=0. Курсор вне
+ ; области данных — переход к кластеру 2 (один раз за поиск); второй раз или
+ ; поиск начат с 2 — CF=1, места нет. Отказ чтения FAT — CF=1 и код в
+@@ -1523,8 +1616,9 @@ NEXT_FREE_FAT_SECTOR:
+         CALL VALIDATE_FREE_HINT
+         JR NZ,.wrap
+ .read:
+-        CALL @WDOS.CURIT
++        CALL SCAN_READ                          ; без сверки CRC: находку проверит FOUND_CHECK
+         RET NC
++.failed:
+         LD A,(@WDOS.ABT)
+         LD (FREE_SCAN_IO_FAILED),A
+         SCF
+diff --git a/src/extension_ids.inc b/src/extension_ids.inc
+index 35ad95e..fc5b10e 100644
+--- a/src/extension_ids.inc
++++ b/src/extension_ids.inc
+@@ -2,7 +2,7 @@ ID_STREAM_WITH_HANDLER        EQU 0
+ ID_READ_SECTORS               EQU 1
+ ID_STREAM_IO_ERROR            EQU 2
+ ID_INIT_FREE_SCAN             EQU 3
+-ID_CHECK_FREE_SCAN_LIMIT      EQU 4
++ID_SCAN_FREE_SECTOR           EQU 4
+ ID_NEXT_FREE_FAT_SECTOR       EQU 5
+ ID_FAT_SECTOR_IN_RANGE        EQU 6
+ ID_POSITION_FAT_READ          EQU 7
+diff --git a/src/filex.asm b/src/filex.asm
+index e7a6966..b104a4e 100644
+--- a/src/filex.asm
++++ b/src/filex.asm
+@@ -1342,6 +1342,7 @@ FILEX_CONTEXTS_EQUAL:
+ FILEX_MOVE_WORKER:
+         XOR A
+         LD (FILEX_DOTDOT_CHANGED),A
++        LD (FILEX_DEST_ABSENT),A
+         CALL FILEX_SET_SOURCE_DIRECTORY
+         LD HL,(FILEX_SOURCE_QUERY)
+         XOR A:LD (@WDOS.ABT),A
+@@ -1357,11 +1358,21 @@ FILEX_MOVE_WORKER:
+         CALL FILEX_VALIDATE_MOVE_ANCESTRY
+         RET NZ
+ 
++        ; Назначение ищется одним проходом — запись любого типа. Прежде два:
++        ; того же типа, что источник, затем (не нашлось) другого; и ещё раз
++        ; имя проверял ENTREZ при создании ссылки. При нулевой маске типов
++        ; отказ чтения — NZ и CF=1 (FIND_IO_ERROR): ловится до разбора
++        ; найденного. Прежде он принимался за «найдено», и MOVE разбирал
++        ; прежнее содержимое ENTRY.
+         CALL FILEX_SET_DEST_DIRECTORY
+         LD HL,(FILEX_DEST_QUERY)
+         XOR A:LD (@WDOS.ABT),A
+-        CALL @WDOS.SRHDRN
++        CALL FILEX_FIND_ANY_TYPE
++        JR C,.destination_media                 ; NZ: выход MEDIA
+         JR Z,.destination_not_found
++        LD HL,(FILEX_DEST_QUERY)
++        LD A,(@WDOS.ENTRY+11):XOR (HL):AND #10
++        LD A,FILEX_STATUS_EXISTS:JR NZ,.exists  ; другого типа: заменять нельзя
+         LD DE,FILEX_DEST_CONTEXT
+         CALL FILEX_CAPTURE_FOUND
+         RET NZ
+@@ -1370,25 +1381,27 @@ FILEX_MOVE_WORKER:
+         LD A,(IY+FILEX_P_FLAGS):BIT 0,A
+         LD A,FILEX_STATUS_EXISTS:RET Z
+         JP FILEX_MOVE_REPLACE
++.exists:
++        OR A
++        RET
+ 
+ .destination_not_found:
+         LD A,(@WDOS.ABT):OR A
++.destination_media:
+         LD A,FILEX_STATUS_MEDIA:RET NZ
+-        LD HL,(FILEX_DEST_QUERY)
+-        LD A,(HL):XOR #10:LD (HL),A
+-        PUSH HL
+-        XOR A:LD (@WDOS.ABT),A
++        LD A,1:LD (FILEX_DEST_ABSENT),A         ; имени нет: ENTREZ не ищет его снова
++        JP FILEX_MOVE_CREATE
++
++; SRHDRN без разбора типа (FIND_TYPE_MASK = 0, как ENTREZ_ANY_TYPE). Вход и
++; выход — как у SRHDRN: NZ, CF=0 — найдено (ENTRY — запись), Z — нет; NZ,
++; CF=1 — отказ чтения.
++FILEX_FIND_ANY_TYPE:
++        XOR A:LD (@WDOS.FIND_TYPE_MASK+1),A
+         CALL @WDOS.SRHDRN
+-        POP HL
+         PUSH AF
+-        LD A,(HL):XOR #10:LD (HL),A
++        LD A,#10:LD (@WDOS.FIND_TYPE_MASK+1),A
+         POP AF
+-        JR Z,.create_new
+-        LD A,FILEX_STATUS_EXISTS:OR A:RET
+-.create_new:
+-        LD A,(@WDOS.ABT):OR A
+-        LD A,FILEX_STATUS_MEDIA:RET NZ
+-        JP FILEX_MOVE_CREATE
++        RET
+ 
+ FILEX_MOVE_SUCCESS:
+         LD HL,1:LD (FILEX_RESULT),HL
+@@ -1549,8 +1562,15 @@ FILEX_CREATE_DESTINATION_LINK:
+         LD HL,(FILEX_DEST_QUERY)
+         INC HL
+         XOR A:LD (@WDOS.ABT),A
++        ; Имя назначения только что искали без разбора типа и не нашли
++        ; (FILEX_MOVE_WORKER): ENTREZ не проверяет его ещё одним проходом.
++        LD A,(FILEX_DEST_ABSENT):LD (@WDOS.ENTREZ_NAME_FREE),A
+         LD A,(FILEX_SOURCE_CONTEXT+FILEX_CONTEXT_ENTRY+11)
+         CALL WDOS_EXT.SVHDFL_KEEP_ATTR  ; сразу с полным атрибутом источника
++        PUSH AF
++        XOR A:LD (@WDOS.ENTREZ_NAME_FREE),A
++        LD (FILEX_DEST_ABSENT),A
++        POP AF
+         JR NZ,.failed
+         XOR A
+         RET
+@@ -2526,6 +2546,7 @@ FILEX_DOTDOT_CLUSTER:       DS 4
+ FILEX_DOTDOT_LBA:           DS 4
+ FILEX_DOTDOT_OLD_PARENT:    DS 4
+ FILEX_DOTDOT_CHANGED:       DS 1
++FILEX_DEST_ABSENT:          DS 1        ; ≠0 — имени назначения нет (поиск любого типа)
+ FILEX_ANCESTRY_CURRENT:     DS 4
+ FILEX_ANCESTRY_PARENT:      DS 4
+ FILEX_ANCESTRY_LIMIT:       DS 2
+diff --git a/src/main.asm b/src/main.asm
+index e752c1f..4666eb2 100644
+--- a/src/main.asm
++++ b/src/main.asm
+@@ -20,7 +20,7 @@ API_TABLE:
+         JP FAT_INFO                      ; 2
+         JP FAT_MOUNT                     ; 3
+         JP WDOS.RDD                      ; 4
+-        JP WDOS.SDD                      ; 5
++        JP FAT_RAW_WRITE                 ; 5: SDD, сбрасывает и корень
+         JP WDOS.GIPAG                    ; 6
+         JP FAT_READ                      ; 7
+         JP FAT_WRITE                     ; 8
+diff --git a/src/public.asm b/src/public.asm
+index fad9ac0..85eab91 100644
+--- a/src/public.asm
++++ b/src/public.asm
+@@ -1,4 +1,13 @@
+ ; Публичные операции самостоятельного драйвера. Адреса обработчиков внутренние.
++; Сырая запись секторов (вход 5): приложение могло переписать и FAT, и
++; каталоги — сбрасывается и таблица цепочки корня. Кэши FILEX снимает каждый
++; записываемый сектор (FILEX_BUFFER_REUSED); запись самим драйвером корень не
++; трогает.
++FAT_RAW_WRITE:
++        PUSH AF
++        XOR A:LD (WDOS_EXT.ROOT_READY),A
++        POP AF
++        JP WDOS.SDD
+ FAT_NOT_SUPPORTED:
+         LD A,FAT32_UNSUPPORTED
+ FAT_ERROR:
+diff --git a/src/safety.asm b/src/safety.asm
+index f02354d..f5e4b5e 100644
+--- a/src/safety.asm
++++ b/src/safety.asm
+@@ -572,7 +572,10 @@ DIR_LIST_OPEN:
+ ; Поиск (FNDSN) и создание записи (SVHDFL): DIR_CHAIN, затем поток на начало
+ ; каталога: LSTCAT → CUHL/CUDE, TOS; выход CF=0. Испорчен — ABT=#FE, EOC=#FF,
+ ; CF=1: поиск — FIND_IO_ERROR, создание — отказ носителя до любой записи.
++; Новый проход — FREE_SLOT_RUN снова ищет место (DIR_MODE=0): режим прошлой
++; записи (продолжение, серия) остаётся и после её отказа.
+ DIR_STREAM_OPEN:
++        XOR A:LD (DIR_MODE+1),A
+         LD HL,(@WDOS.LSTCAT),DE,(@WDOS.LSTCAT+2)
+         CALL DIR_CHAIN
+         JP NZ,FAT_LINK_ERROR
+@@ -779,10 +782,27 @@ MKFILE_TAIL:
+ ; старые данные свободного кластера (обрывки записей удалённых файлов), и
+ ; обход или удаление могли освободить по ним чужие цепочки. Теперь тело
+ ; пишется первым; при отказе тела цепочка освобождается.
++; Имя проверяется первым, целиком — ENTREZ: недопустимое или занятое (коды
++; 1–4) — отказ без единой записи на носитель; отказ чтения каталога — #FF.
++; Прежде здесь проверялась только допустимость (NAME_PRECHECK), и под занятое
++; имя MKDIR выделял кластер, писал тело каталога и освобождал цепочку.
+ MKDIR_ENTRY:
+-        LD (@WDOS.CGHL),HL
+-        CALL NAME_PRECHECK
+-        RET NZ
++        PUSH HL
++        XOR A:LD (@WDOS.ABT),A
++        LD A,#10
++        CALL @WDOS.ENTREZ_ANY_TYPE              ; HL — имя
++        POP HL
++        JR Z,.free
++        LD B,A
++        LD A,(@WDOS.ABT):OR A
++        LD A,B                                  ; код имени
++        JR Z,.refused
++        LD A,#FF                                ; каталог не прочитан
++.refused:
++        OR A
++        RET
++.free:
++        LD (@WDOS.CGHL),HL                      ; поиск имени (SRHDRN) менял CGHL
+         CALL DIR_CHECK
+         RET NZ
+         LD HL,0
+@@ -799,11 +819,13 @@ MKDIR_ENTRY:
+         LD HL,@WDOS.ENTRY                       ; «.»: сам каталог
+         LD (HL),"."
+         INC HL
+-        LD (HL),#20
+-        INC HL
+         LD A,32
+-        LD B,9
+-        CALL @WDOS.NOPING+1
++        LD B,10
++        CALL @WDOS.NOPING+1                     ; HL — ENTRY+11 (EFLG=#10)
++        ; Байт 12 — признаки строчных букв короткого имени: его ставит проверка
++        ; имени (ENTREZ выше, 2026-12-05), у «.» и «..» он нулевой (Codex).
++        INC HL
++        LD (HL),0
+         LD HL,(@WDOS.CUHL)
+         LD (@WDOS.CLSHL),HL
+         LD HL,(@WDOS.CUDE)
+@@ -1220,11 +1242,154 @@ APPEND_DIR_OUTCOME:
+         DJNZ .byte
+         RET
+ 
++; Место для новой записи каталога (NXDCL): серия из N подряд удалённых
++; записей (#E5) в прочитанном секторе LOBU до конца каталога (первой записи
++; с нулём). N — записей новой записи: LFN-записи от CGDE вниз до короткой в
++; NXTBM, по 32 байта. Прежде новые записи всегда дописывались в конец, и
++; каталог рос от каждого создания и переименования: у сохранения HMM2 — на
++; 6 слотов, и поиск по каталогу шёл всё дольше. Серия ищется только внутри
++; сектора: запись через границу сектора по-прежнему уходит в конец каталога.
++; Серия найдена — режим DIR_MODE=2: DIR_END не пишет маркер конца. Нет серии
++; — конец каталога, как прежде FIEL. Режим 1 — продолжение: запись с конца
++; каталога не уместилась в прошлый сектор (FELD), и остаток идёт подряд с
++; начала этого — сектор не разбирается: за прежним нулём всё свободно, хоть
++; там и остались старые байты. Режим сбрасывает DIR_STREAM_OPEN.
++; Выход: Z — место найдено, HL на нём (FELD); NZ — места в секторе нет (FIIL).
++; Портит AF, BC, DE.
++FREE_SLOT_RUN:
++        LD HL,(@WDOS.CGDE)
++        RES 4,H                                 ; 32·(N−1): CGDE от NXTBM
++        PUSH HL
++        ADD HL,HL:ADD HL,HL:ADD HL,HL           ; H = N−1
++        LD C,H:INC C                            ; C — сколько записей нужно
++        LD HL,@WDOS.LOBU
++DIR_MODE:
++        LD A,0                                  ; 0 — поиск, 1 — продолжение, 2 — серия
++        DEC A:JR Z,.done                        ; продолжение: Z, HL=LOBU
++        LD B,16
++        LD D,L                                  ; D — длина серии (L=0)
++.slot:
++        LD A,(HL)
++        OR A:JR Z,.done                         ; конец каталога: Z
++        INC D
++        CP #E5:JR Z,.run
++        LD D,0                                  ; живая запись рвёт серию
++.run:
++        LD A,D:CP C:JR Z,.found
++        LD A,L:ADD A,32:LD L,A                  ; NZ: L≠0 без переноса, H≠0 с ним
++        JR NC,.same_page
++        INC H
++.same_page:
++        DJNZ .slot
++.done:
++        POP DE
++        RET
++.found:                                         ; HL — последняя запись серии
++        POP DE                                  ; DE = 32·(N−1)
++        OR A:SBC HL,DE                          ; HL — первая запись серии
++        LD A,2:LD (DIR_MODE+1),A                ; серия: DIR_END не пишет маркер
++        XOR A                                   ; Z
++        RET
++        ASSERT @WDOS.NXTBM == #1000, FREE_SLOT_RUN ждёт NXTBM=#1000 (RES 4,H)
++        ASSERT low @WDOS.LOBU == 0, FREE_SLOT_RUN ждёт LOBU с начала страницы
++
++; Новая запись без LFN — по правилу Windows (ENTREZ): имя — корректное 8.3,
++; а имя и расширение — каждое целиком в одном регистре (буквы только
++; заглавные или только строчные), без пробела внутри. Прежде LFN писался для
++; любого имени с заглавной буквой: H2T00001.SAV занимало два слота с коротким
++; H2T000~1SAV и стоило двух лишних проходов по каталогу на подбор этого
++; имени. Строчная часть отмечается флагом регистра NT (байт 12: 8 — имя,
++; 16 — расширение), как у Windows; WC показывает короткие записи строчными
++; независимо от флага, поиск регистр не различает.
++; Вход: ENTRY — 11 байт 8.3 в регистре имени (LNLNGcs). Выход: Z — годно,
++; ENTRY в верхнем регистре, ENTRY+12 — флаги; NZ — нужен LFN, ENTRY+12 = 0.
++; Портит AF, BC, DE, HL.
++SFN_CASE_RULE:
++        LD HL,@WDOS.ENTRY
++        XOR A:LD (@WDOS.ENTRY+12),A
++        LD E,A                                  ; E — флаги регистра NT
++        LD BC,#0808                             ; имя: 8 байт, флаг 8
++        CALL .part:RET NZ
++        LD BC,#0310                             ; расширение: 3 байта, флаг 16
++        CALL .part:RET NZ
++        LD A,E:LD (@WDOS.ENTRY+12),A
++        XOR A
++        RET
++; Часть из B байт с HL, C — её флаг строчных. D: бит 0 — была заглавная,
++; бит 1 — строчная, бит 2 — пробел (дальше в части — только пробелы).
++.part:
++        LD D,0
++.char:
++        LD A,(HL):OR A:JR Z,.long               ; имя не в 8.3 (NESN)
++        CALL @WDOS.SNCEN:JR Z,.long             ; + , . ; = [ ] — только в LFN
++        CP " ":JR NZ,.not_space
++        SET 2,D:JR .next
++.not_space:
++        BIT 2,D:JR NZ,.long                     ; пробел внутри
++        CALL @WDOS.CAPS_SV:JR NZ,.not_upper
++        SET 0,D
++.not_upper:
++        LD A,(HL):CALL @WDOS.ACS
++        CP (HL):JR Z,.next
++        SET 1,D:LD (HL),A                       ; строчная — в верхний регистр
++.next:
++        INC HL:DJNZ .char
++        LD A,D:AND 3:CP 3:JR Z,.long            ; смешанный регистр
++        BIT 1,D:RET Z                           ; без строчных — без флага
++        LD A,E:OR C:LD E,A
++        XOR A
++        RET
++.long:
++        OR 1                                    ; NZ
++        RET
++
++; Необязательный вход записи серии секторов порта (DRIVER_BIND, HL —
++; таблица+8): таблица+9 — JP, таблица+12 — метка #25 (SD-ZC: CMD25). Есть —
++; его адрес в BLOCK_RUN_CALL; нет — 0, запись посекторно, как прежде.
++BIND_SERIES:
++        INC HL
++        LD A,(HL):CP #C3:JR NZ,.single
++        PUSH HL
++        INC HL:INC HL:INC HL
++        LD A,(HL)
++        POP HL
++        CP #25:JR Z,.run
++.single:
++        LD HL,0
++.run:
++        LD (BLOCK_RUN_CALL+1),HL
++        RET
++
++; Два и более сектора подряд (BLOCK_WRITE) — одним вызовом записи серии
++; порта: SD-ZC — CMD25, одно ожидание программирования на серию вместо
++; каждого сектора. Вход: HL — буфер, A — секторов, (SP) — DE вызывающего.
++; Выход: A=0, CF=0, HL — за серией; отказ — A≠0, CF=1. BLOCK_LBA прежний.
++BLOCK_WRITE_RUN:
++        POP DE
++        PUSH HL
++        LD B,A
++.end:
++        INC H:INC H
++        DJNZ .end
++        EX (SP),HL                              ; (SP) — конец, HL — начало
++        LD B,H:LD C,L
++        LD HL,(@BLOCK_LBA)
++        LD DE,(@BLOCK_LBA+2)
++BLOCK_RUN_CALL:
++        CALL 0
++        LD (@WDOS.ABT),A
++        POP HL
++        OR A
++        RET Z
++        SCF
++        RET
++
+ ; ---------------------------------------------------------------- данные
+ DIR_CHAIN_LEFT:         DS 2
+ DIR_CHAIN_READ:         DS 1
+ DIR_CHAIN_SUB:          DS 1
+ FREE_SCAN_IO_FAILED:    DS 1
++SCAN_UNVERIFIED:        DS 1    ; ≠0 — сектор FAT в SECBU прочитан поиском без сверки CRC
+ RENAME_OLD_LBA:         DS 4
+ RENAME_OLD_OFFSET:      DS 2
+ LANDED_CLUSTER:         DS 4

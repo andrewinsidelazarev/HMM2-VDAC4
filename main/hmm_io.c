@@ -52,12 +52,16 @@ static void channel_enter(void){
 static void channel_leave(void){__atomic_store_n(&io_channel,0,__ATOMIC_RELEASE);}
 #endif
 int hmm_window_owner;
+void hmm_gfx_cancel(void);
+void hmm_gfx_settle(void);
+int hmm_audio_self(void);
 /* Codex: запретить запоздалому ответу писать в уже освобождённый буфер вызывающего. */
 void hmm_io_cancel(void){
     if(!io_mutex)return;
     hmm_core->mutex_lock(io_mutex);
     awaiting=graphics_awaiting=fs_awaiting=0;response=0;
     received=fs_write_sent=0;graphics_status=fs_status=255;
+    hmm_gfx_cancel();
     channel_leave();hmm_window_owner=0;hmm_read_hold=0;
     hmm_core->mutex_unlock(io_mutex);
     if(io_signal)hmm_core->signal_give(io_signal);
@@ -67,6 +71,14 @@ static void request_lock(void){
     if(!hmm_running){hmm_core->mutex_unlock(io_mutex);hmm_fail("Application stopped");}
 }
 static uint32_t sd_bytes,sd_wait,sd_requests;
+/* Клод (167): раздельный учёт SD (строка HMM2 READS, hmm_video.c): [0] чтения игры E4/E5, [1] чтения задачи звука, [2] атласы E6, которых
+ * игра ждала сразу, [3] атласы E6 в фоне (ожидание — только время, когда игра стояла в hmm_gfx_settle). Байты, мс, запросы — накопительно. */
+static uint32_t split_bytes[4],split_wait[4],split_requests[4],split_flight;
+static void split_add(unsigned kind,uint32_t bytes,uint32_t wait){split_bytes[kind]+=bytes;split_wait[kind]+=wait;++split_requests[kind];}
+void hmm_sd_split(uint32_t *out){
+    for(unsigned i=0;i<4;i++){out[i*3]=split_bytes[i];out[i*3+1]=split_wait[i];out[i*3+2]=split_requests[i];}
+    out[12]=split_flight;
+}
 // Клод: из них — картинки с SD прямо в RAM_G (E6, hmm_remote_graphics): HMM2 PERF E6_B отделяет атласы GPU от чтений для процессора.
 uint32_t hmm_gfx_bytes;
 void hmm_sd_stats(uint32_t *bytes,uint32_t *wait,uint32_t *requests){
@@ -129,6 +141,7 @@ static void wr32(uint8_t *p,uint32_t v) { wr16(p,v); wr16(p+2,v>>16); }
 /* Codex: Z80 читает DAT и пишет RAM_G через свой SPI; ESP передаёт только адреса.
  * Подтверждение приходит после DMA, поэтому DL не использует незавершённый битмап. */
 void hmm_remote_graphics(uint32_t offset,uint32_t address,uint32_t size) {
+    hmm_gfx_settle();
     if(offset&HMM_RU_SOURCE){hmm_ru_graphics(offset,address,size);return;}
     if(!size||(offset&511)||(size&511)||address>=0x300000||size>0x300000-address
        ||offset>hmm_package_size||size>hmm_package_size-offset)hmm_fail("Invalid graphics transfer");
@@ -163,15 +176,97 @@ void hmm_remote_graphics(uint32_t offset,uint32_t address,uint32_t size) {
         if(hmm_core->link_read(0x5c,&status,1)!=ZM_OK)hmm_fail("FT_STAT read failed");
         if(status&(1u<<25))hmm_fail("FT RAM_G SPI queue overflow");
         hmm_gpu_busy_leave();
-        sd_bytes+=count;hmm_gfx_bytes+=count;sd_wait+=hmm_core->millis()-start;++sd_requests;
+        sd_bytes+=count;hmm_gfx_bytes+=count;sd_wait+=hmm_core->millis()-start;++sd_requests;split_add(2,count,hmm_core->millis()-start);
         trace_end(count);offset+=count;address+=count;size-=count;
     }
+}
+/* Клод (167): фоновая загрузка атласа. Z80 читает SD и пишет RAM_G сам, процессору ESP ждать его незачем: запрос уходит, игра считает
+ * дальше, а итог (ответ 77 и FT_STAT) принимает hmm_gfx_settle — перед любым следующим обращением потока игры к FT/LINK (обёртки таблицы
+ * ядра ниже), перед следующим запросом SD и перед публикацией кадра. Пока Z80 пишет RAM_G (gfx_inflight: от события E6 до ответа 77),
+ * в FT не ходит никто: поток игры остановят обёртки, задачу курсора — hmm_gfx_inflight (очередь записи Evo в RAM_G держит 8 байт,
+ * FT_STAT 25, плата 01.11). Канал SD отпускает сам обработчик 77, чтобы звук не ждал, пока игра дойдёт до приёма.
+ * Только один кусок до 32 КиБ из HMM2.DAT; остальное — прежний hmm_remote_graphics. */
+static volatile int gfx_inflight;
+static int gfx_pending,gfx_async;
+static uint32_t gfx_start,gfx_count,gfx_offset,gfx_done_at;
+static uintptr_t gfx_owner;
+static const zm_core_t *raw_core;
+#ifdef HMM2_HOST
+static uintptr_t gfx_self(void){return 1;}
+#else
+static uintptr_t gfx_self(void){uintptr_t id;__asm__ volatile("rur.threadptr %0":"=a"(id));return id;}
+#endif
+int hmm_gfx_inflight(void){return __atomic_load_n(&gfx_inflight,__ATOMIC_SEQ_CST);}
+void hmm_gfx_cancel(void){__atomic_store_n(&gfx_inflight,0,__ATOMIC_SEQ_CST);gfx_async=0;gfx_pending=0;}
+static void gfx_fail(const char *reason){
+    char message[96];snprintf(message,sizeof(message),"%s E6 O%lu L%lu",reason,(unsigned long)gfx_offset,(unsigned long)gfx_count);
+    hmm_io_cancel();hmm_fail(message);
+}
+void hmm_remote_graphics_start(uint32_t offset,uint32_t address,uint32_t size){
+    hmm_gfx_settle();
+    if(!size||size>32768||(offset&HMM_RU_SOURCE)){hmm_remote_graphics(offset,address,size);return;}
+    if((offset&511)||(size&511)||address>=0x300000||size>0x300000-address
+       ||offset>hmm_package_size||size>hmm_package_size-offset)hmm_fail("Invalid graphics transfer");
+    uint8_t request[12];
+    /* Задача курсора могла быть внутри своей записи FT: hmm_gpu_busy_enter дожидается её выхода, затем признак полёта закрывает FT
+     * для неё до ответа 77. Счётчик занятости сразу снимается — после ответа курсор снова живёт, даже если игра ещё не приняла итог. */
+    hmm_gpu_busy_enter();channel_enter();
+    request_lock();
+    ++request_id;graphics_awaiting=1;graphics_status=255;gfx_async=1;
+    __atomic_store_n(&gfx_inflight,1,__ATOMIC_SEQ_CST);
+    wr16(request,request_id);wr32(request+2,offset);wr32(request+6,address);wr16(request+10,(uint16_t)size);
+    trace_begin(0xE6,1,"HMM2.DAT",offset,size);
+    hmm_core->mutex_unlock(io_mutex);
+    hmm_gpu_busy_leave();
+    gfx_pending=1;gfx_owner=gfx_self();gfx_start=hmm_core->millis();gfx_count=size;gfx_offset=offset;
+    if(hmm_core->event(0xE6,request,sizeof(request),1000)!=ZM_OK){gfx_pending=0;gfx_fail("Graphics queue full");}
+}
+void hmm_gfx_settle(void){
+    if(!gfx_pending||gfx_owner!=gfx_self())return;
+    gfx_pending=0;
+    // Остановка или раскрутка исключения: итог не нужен, ждать нечего (как у прерванного синхронного E6).
+    if(!hmm_running||hmm_exception_pending())return;
+    const uint32_t wait=hmm_core->millis();
+    for(;;){
+        hmm_core->mutex_lock(io_mutex);
+        const int done=!graphics_awaiting,status=graphics_status;
+        hmm_core->mutex_unlock(io_mutex);
+        if(done){if(status)gfx_fail("Graphics SD error");break;}
+        if(!hmm_running)hmm_fail("Application stopped");
+        if((uint32_t)(hmm_core->millis()-gfx_start)>10000)gfx_fail("Graphics timeout");
+        // Сигнал ответа мог забрать ждущий звук: короткий срок ожидания, состояние перечитывается.
+        hmm_core->signal_wait(io_signal,2);
+    }
+    uint32_t status;
+    if(raw_core->link_read(0x5c,&status,1)!=ZM_OK)hmm_fail("FT_STAT read failed");
+    if(status&(1u<<25))hmm_fail("FT RAM_G SPI queue overflow");
+    const uint32_t blocked=hmm_core->millis()-wait;
+    sd_bytes+=gfx_count;hmm_gfx_bytes+=gfx_count;sd_wait+=blocked;++sd_requests;split_add(3,gfx_count,blocked);
+    split_flight+=gfx_done_at-gfx_start;
+}
+/* Клод (167): обёртки таблицы ядра — барьер фоновой загрузки на всех обращениях потока игры к FT и LINK (hmm_gpu, hmm_video, hmm_locale,
+ * окна сообщений). Таблица копируется один раз за загрузку ELF; задача курсора и звук идут через те же обёртки, но приём итога
+ * делает только поток, начавший загрузку (gfx_owner). */
+static zm_core_t fenced_core;
+static int fenced_ft_write(uint32_t address,const uint32_t *words,uint32_t count){hmm_gfx_settle();return raw_core->ft_write(address,words,count);}
+static int fenced_ft_read(uint32_t address,uint32_t *value){hmm_gfx_settle();return raw_core->ft_read(address,value);}
+static int fenced_link_read(uint32_t address,uint32_t *words,uint32_t count){hmm_gfx_settle();return raw_core->link_read(address,words,count);}
+static int fenced_link_write(uint32_t address,const uint32_t *words,uint32_t count){hmm_gfx_settle();return raw_core->link_write(address,words,count);}
+static void fence_core(void){
+    if(hmm_core==&fenced_core)return;
+    raw_core=hmm_core;
+    size_t n=raw_core->size<sizeof(fenced_core)?raw_core->size:sizeof(fenced_core);
+    memset(&fenced_core,0,sizeof(fenced_core));memcpy(&fenced_core,raw_core,n);
+    fenced_core.ft_write=fenced_ft_write;fenced_core.ft_read=fenced_ft_read;
+    fenced_core.link_read=fenced_link_read;fenced_core.link_write=fenced_link_write;
+    hmm_core=&fenced_core;
 }
 static size_t read_block(uint32_t offset,void *data,size_t size) {
     uint8_t request[8];
     if(!size)return 0;
     if(!data||size>32768)hmm_fail("SD request exceeds 32 KiB");
     if(!hmm_running) hmm_fail("Application stopped");
+    hmm_gfx_settle();
     channel_enter();
     request_lock();
     ++request_id; wanted=(uint16_t)size; received=0; awaiting=1;response=data;
@@ -192,6 +287,7 @@ static size_t read_block(uint32_t offset,void *data,size_t size) {
         if(!hmm_running)hmm_fail("Application stopped");
         if(done) {
             sd_bytes+=(uint32_t)size;sd_wait+=hmm_core->millis()-start;++sd_requests;
+            split_add(hmm_audio_self()?1:0,(uint32_t)size,hmm_core->millis()-start);
             trace_end((int)size);
             break;
         }
@@ -293,6 +389,7 @@ int hmm_fs_call(unsigned op,const char *name,const char *other,uint32_t offset,v
     uint8_t request[35]={0};
     if(op>6 || length>7680 || (length && !data) || strlen(name)>12 || (other && strlen(other)>12)) return -1;
     if(!hmm_running) hmm_fail("Application stopped");
+    hmm_gfx_settle();
     channel_enter();
     request_lock();
     ++request_id; fs_awaiting=1; received=0; wanted=length;fs_op=op;fs_write_sent=0;response=data;awaiting=op==1;
@@ -320,7 +417,7 @@ int hmm_fs_call(unsigned op,const char *name,const char *other,uint32_t offset,v
         if(done)channel_leave();
         hmm_loading_tick();
         if(!hmm_running)hmm_fail("Application stopped");
-        if(done) {trace_end(result);return result;}
+        if(done) {split_add(hmm_audio_self()?1:0,op==1?length:0,hmm_core->millis()-start);trace_end(result);return result;}
         if((uint32_t)(hmm_core->millis()-start)>timeout) trace_timeout("SD timeout");
     }
 }
@@ -366,6 +463,7 @@ int hmm_command(uint8_t cmd,const uint8_t *p,uint16_t n) {
         if(hmm_running&&n==3&&graphics_awaiting&&rd16(p)==request_id){graphics_status=p[2];ok=1;}
         if(hmm_core->reply(0xF7,&ok,1)!=ZM_OK)ok=0;
         if(ok)graphics_awaiting=0;
+        if(ok&&gfx_async){gfx_async=0;gfx_done_at=hmm_core->millis();__atomic_store_n(&gfx_inflight,0,__ATOMIC_SEQ_CST);channel_leave();}
         hmm_core->mutex_unlock(io_mutex);
         if(ok)hmm_core->signal_give(io_signal);
     } else if(cmd==0x74) {
@@ -443,6 +541,7 @@ int hmm_command(uint8_t cmd,const uint8_t *p,uint16_t n) {
     return ZM_OK;
 }
 int hmm_io_init(void){
+    fence_core();hmm_gfx_cancel();
     io_signal=hmm_core->signal_create();io_mutex=hmm_core->mutex_create();
     request_id=0;awaiting=graphics_awaiting=fs_awaiting=0;response=0;
     ps2_head=ps2_tail=ps2_lost=0;ps2_produced=ps2_consumed=0;

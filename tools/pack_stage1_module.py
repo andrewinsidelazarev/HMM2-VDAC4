@@ -38,6 +38,14 @@ def pack(path):
     combined=data+reloc
     packed=zopfli.zlib.compress(combined,numiterations=200,blocksplittingmax=0)[2:-4]
     assert zlib.decompress(packed,-15)==combined
+    # Клод (06.12.2026, сборка 178): после распаковки этот поток отдаётся звуку (144 КиБ) и окнам чтения (до 28 по 2 КиБ,
+    # hmm_files.c); ёмкость — его длина h[2]. Таблица цветов 256 КиБ ушла из ELF вместе со сжатой копией (31 КиБ), поток стал
+    # короче. Он добивается спереди пустыми несжатыми блоками DEFLATE (BFINAL=0, LEN=0: 00 00 00 FF FF) — на выход они не дают
+    # ничего, поток остаётся корректным, а ёмкость — как в 177.
+    recycled=144*1024+28*2048
+    if len(packed)<recycled:
+        packed=b'\x00\x00\x00\xff\xff'*((recycled-len(packed)+4)//5)+packed
+        assert zlib.decompress(packed,-15)==combined
     assert len(packed)>=192*1024,'Recycled audio history requires192KiB'
     original_resident=ts[5]+ds[5]+bs[5]+ps[5]
     memsize=bs[3]+bs[5]-ds[3]

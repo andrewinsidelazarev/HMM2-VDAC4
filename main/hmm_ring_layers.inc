@@ -183,13 +183,19 @@ bool emit_ring(const Draw &layer){
     // Codex: клетки не пересекаются. Сначала их непрозрачные основы, затем
     // плоскости теней в прежнем порядке и живые хвосты. Это убирает смену
     // COLOR_RGB/COLOR_A после каждой клетки и сохраняет порядок каждого пикселя.
+    /* Клод (165): признак «у показанной клетки есть плоскости теней» — по её месту в ring_cells (клетку проверил ring_cell здесь).
+     * Прежде каждая плоскость заново обходила все ~336 клеток окна (RingCell в PSRAM, по блоку на клетку): на плате фон стоил
+     * 11–21 % кадра против 3–6 % в QEMU. Теперь проход плоскости берёт из ring_cells только клетки с тенями; порядок вершин прежний. */
+    bool shaded[512];
     for(int y=ring_y;y<ring_y+ring_rows;++y)for(int x=ring_x;x<ring_x+ring_cols;++x){
+        bool &shades=shaded[(unsigned(y)&15)*32+(unsigned(x)&31)];shades=false;
         const uint32_t address=background[ring_background_column(x)];auto *p=ring_cell(x,y);
         if(!p||!p->valid){ring_background_empty(address,bank,ring_background_slot(x,y));continue;}auto &cell=*p;
         const bool was_cached=cell.frame_cached;
         cell.frame_cached=cell.usable&&ring_upload(cell,cell.frame_address,address,bank,copies);
         if(was_cached!=cell.frame_cached)ring_live_revision=0;
-        if(cell.frame_cached)++ring_hits;else {copies.flush();++ring_fallbacks;ring_background_empty(address,bank,ring_background_slot(x,y));}
+        if(cell.frame_cached){++ring_hits;shades=cell.bytes>1024;}
+        else {copies.flush();++ring_fallbacks;ring_background_empty(address,bank,ring_background_slot(x,y));}
     }
     copies.flush();
     // Codex: одна вершина на колонку вместо вершины на каждую клетку.
@@ -211,7 +217,7 @@ bool emit_ring(const Draw &layer){
     }
     for(unsigned plane=0;plane<RING_SHADE_PLANES;++plane){bool any=false;
         for(int y=ring_y;y<ring_y+ring_rows;++y)for(int x=ring_x;x<ring_x+ring_cols;++x){
-            const auto *p=ring_cell(x,y);if(!p||!p->valid||!p->frame_cached)continue;const auto &cell=*p;
+            const unsigned at=(unsigned(y)&15)*32+(unsigned(x)&31);if(!shaded[at])continue;const auto &cell=*ring_cells[at];
             unsigned offset=0;for(unsigned k=0;k<plane;++k)offset+=((cell.layout>>(k*8))&255)?128:1024;
             if(offset>=cell.bytes-1024)continue;any=true;
             Draw covered;covered.r={x*32+tx,y*32+ty,32,32};if(!map_hidden(covered))ring_vertex(cell.frame_address+offset,shade,x,y,tx,ty,unsigned(cell.layout>>(plane*8))&255);

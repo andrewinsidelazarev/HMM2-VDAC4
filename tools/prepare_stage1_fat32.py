@@ -30,8 +30,10 @@ def prepare():
 # Клод: драйвер FAT32 из DOOM VDAC4 — тот, с которым исправление 3 и DOOM работают на плате.
 # Сборка 28.10 с 5d54fc4 на плате упала на этапах 3–4 (SD, FAT32). Порт SD у обоих одинаковый
 # (символы SD_* совпадают), рабочая страница старого драйвера меньше и с SPG не пересекается.
-DOOM=Path('E:/zx/DOOM VDAC4/third_party/fat32')
-DOOM_REV='DOOM VDAC4 third_party/fat32 (WC c98c4f5 + fixes, as in fix3)'
+# Клод (180): загрузчики 172–180 собраны с драйвером e728390 и исправлениями автора драйвера от 01.12, 03.12 и 06.12
+# (launcher/fat32_driver_e728390.diff). HMM2_FAT32_DRIVER — путь к собранной копии с этим патчем.
+DOOM=Path(os.environ.get('HMM2_FAT32_DRIVER','E:/zx/DOOM VDAC4/third_party/fat32'))
+DOOM_REV='FAT32 Driver e728390 + launcher/fat32_driver_e728390.diff (2026-12-06)'
 def prepare_doom():
     manifest=json.loads((DOOM/'build/manifest.json').read_text())
     for name in ['fat32.bin','fat32-work.bin']:

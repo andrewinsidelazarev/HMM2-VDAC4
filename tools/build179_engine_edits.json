@@ -1,7 +1,7 @@
 {
   "engine/image.cpp": {
     "base": "a465c360379cafd62989cbb91940fdd8d80ef99b165531fc42062c300aecb3ab",
-    "result": "d0b0abe07154eb8f26c0215945f44e613415d33d2afc2632e95c4df22d55d898",
+    "result": "3732b267f2e09c2a9290d75b92787550e07e4ea60ffbf97fa661d2aa6e2d14e4",
     "edits": [
       [
         0,
@@ -9,9 +9,69 @@
         "#ifdef HMM2_PACKED\n#include \"hmm_button_shadow.h\"\n#endif\n"
       ],
       [
+        33,
+        34,
+        "// Клод (178): std::array нужен и без GENERATE_COLOR_TABLE — список нециклических цветов для hmmNearestPALColorId.\n"
+      ],
+      [
+        35,
+        36,
+        ""
+      ],
+      [
+        419,
+        419,
+        "    /* Клод (06.12.2026, сборка 178): индекс палитры по цвету RGB (6 бит на канал) считается той же формулой, что и\n     * generateColorConversionTable («Redmean» по 219 нециклическим цветам), а не берётся из таблицы 64³. Таблица занимала\n     * 256 КиБ PSRAM весь сеанс (.bss модуля) плюс 31 КиБ её сжатой копии; на плате в боях не хватает именно сотен КиБ.\n     * Сверка verify_pal_table.py (hmm2_esp178): формула с KB.PAL из HEROES2.AGG совпадает с зашитой таблицей на всех\n     * 262144 входах. Повторные цвета берутся из прямого кэша на 4096 ответов (16 КиБ): у смешивания кадров цветов немного. */\n    const std::array<uint8_t, 219> hmmNonCyclingColors{ 10,  11,  12,  13,  14,  15,  16,  17,  18,  19,  20,  21,  22,  23,  24,  25,  26,  27,  28,\n                                                        29,  30,  31,  32,  33,  34,  35,  36,  37,  38,  39,  40,  41,  42,  43,  44,  45,  46,  47,\n                                                        48,  49,  50,  51,  52,  53,  54,  55,  56,  57,  58,  59,  60,  61,  62,  63,  64,  65,  66,\n                                                        67,  68,  69,  70,  71,  72,  73,  74,  75,  76,  77,  78,  79,  80,  81,  82,  83,  84,  85,\n                                                        86,  87,  88,  89,  90,  91,  92,  93,  94,  95,  96,  97,  98,  99,  100, 101, 102, 103, 104,\n                                                        105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,\n                                                        124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142,\n                                                        143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161,\n                                                        162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180,\n                                                        181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199,\n                                                        200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 222, 223, 224, 225, 226,\n                                                        227, 228, 229, 230, 236, 237, 242, 243, 244, 245 };\n\n    uint8_t hmmNearestPALColorId( const int32_t r, const int32_t g, const int32_t b )\n    {\n        const uint8_t * gamePalette = fheroes2::getGamePalette();\n        int32_t minDistance = INT32_MAX;\n        uint8_t bestPos = 0;\n        for ( const uint8_t pos : hmmNonCyclingColors ) {\n            const uint8_t * palette = gamePalette + static_cast<ptrdiff_t>( pos ) * 3;\n            const int32_t sumRed = static_cast<int32_t>( palette[0] ) + r;\n            const int32_t offsetRed = static_cast<int32_t>( palette[0] ) - r;\n            const int32_t offsetGreen = static_cast<int32_t>( palette[1] ) - g;\n            const int32_t offsetBlue = static_cast<int32_t>( palette[2] ) - b;\n            const int32_t distance = ( 2 * 2 * 256 + sumRed ) * offsetRed * offsetRed + 4 * 2 * 256 * offsetGreen * offsetGreen\n                                     + ( 2 * ( 2 * 256 + 255 ) - sumRed ) * offsetBlue * offsetBlue;\n            if ( minDistance > distance ) {\n                minDistance = distance;\n                bestPos = pos;\n            }\n        }\n        return bestPos;\n    }\n\n"
+      ],
+      [
+        422,
+        431,
+        "        // Ячейка: бит 31 — занята, биты 8..25 — цвет, биты 0..7 — ответ. Одна 32-битная запись: читатель видит её целиком.\n        static uint32_t cache[4096];\n        const uint32_t key = ( red & 63U ) + ( ( green & 63U ) << 6U ) + ( ( blue & 63U ) << 12U );\n        uint32_t & slot = cache[( key * 2654435761U ) >> 20U];\n        const uint32_t tag = 0x80000000U | ( key << 8U );\n        if ( ( slot & 0xffffff00U ) == tag ) {\n            return static_cast<uint8_t>( slot );\n"
+      ],
+      [
+        432,
+        434,
+        "        const uint8_t id = hmmNearestPALColorId( red & 63, green & 63, blue & 63 );\n        slot = tag | id;\n        return id;\n"
+      ],
+      [
+        839,
+        839,
+        "    /* Клод (05.12.2026, сборка 177): участок чистой работы CPU (hmm_gpu_cpu_begin) закрывается и при исключении. Прежде пара\n     * begin/end стояла двумя строками вокруг выделений; bad_alloc между ними оставлял слой GPU в режиме CPU навсегда. */\n    struct HmmCpuSection {bool saved=hmm_gpu_cpu_begin();~HmmCpuSection(){hmm_gpu_cpu_end(saved);}};\n"
+      ],
+      [
+        871,
+        872,
+        "        {HmmCpuSection cpu;\n"
+      ],
+      [
+        880,
+        881,
+        "        }\n"
+      ],
+      [
         895,
         895,
         "        if(hmm_prepared_button_shadow(in,out,outPos,shadowOffset))return true;\n"
+      ],
+      [
+        900,
+        901,
+        "        {HmmCpuSection cpu;\n"
+      ],
+      [
+        903,
+        904,
+        "        }\n"
+      ],
+      [
+        941,
+        942,
+        "                {HmmCpuSection cpu;\n"
+      ],
+      [
+        945,
+        946,
+        "                }\n"
       ]
     ]
   },
@@ -330,6 +390,27 @@
       ]
     ]
   },
+  "fheroes2/game/game_io.cpp": {
+    "base": "aa7985bab2de2dbf6171adc781ab584315fe7b710c03f25ded41ef73ea1a752d",
+    "result": "36eec3f83feee4242106b395369867cac06417baf08f43821b304b0399112d45",
+    "edits": [
+      [
+        55,
+        55,
+        "#ifdef HMM2_PACKED\n#include \"cursor.h\"\n#include \"screen.h\"\n#endif\n"
+      ],
+      [
+        213,
+        213,
+        "#ifdef HMM2_PACKED\nextern \"C\" void hmm_gpu_wait_cursor( int on );\n#endif\n\n"
+      ],
+      [
+        215,
+        215,
+        "#ifdef HMM2_PACKED\n    // Клод (170): часы курсора на всё время записи (автосохранение в конце хода на плате ~12 с) — с первой записи, а не\n    // через секунду без опроса ввода; снимаются при любом выходе из функции. После окна «закончить ход» в показанном кадре\n    // курсора нет вовсе (Unreal NG: первые ~2 с записи без курсора), задаче курсора нечего переключать — поэтому сначала\n    // курсор ожидания движка (видимый, тема WAIT) и кадр с ним; тема и видимость вернутся по выходе (CursorRestorer).\n    const CursorRestorer hmmCursorRestorer( true, Cursor::WAIT );\n    fheroes2::Display::instance().render();\n    struct HmmWaitCursor\n    {\n        HmmWaitCursor()\n        {\n            hmm_gpu_wait_cursor( 1 );\n        }\n        ~HmmWaitCursor()\n        {\n            hmm_gpu_wait_cursor( 0 );\n        }\n    } hmmWaitCursor;\n#endif\n"
+      ]
+    ]
+  },
   "fheroes2/game/game_mainmenu.cpp": {
     "base": "36254a1570839f5ab96cc96884195c78453dae2e8a98113f853c2326d964dd69",
     "result": "6d1209078db0d75e1494f9363e15530a5f034dd92c57144222b1d9d8fce5c1dd",
@@ -385,12 +466,22 @@
   },
   "fheroes2/game/game_startgame.cpp": {
     "base": "b2e5900724c91603b9050b963024a117b07dc760e948f0db25d40c2f8eb490d5",
-    "result": "70a0caf6809b2e564e1ebdeeed85585ba9661c3624cfb38d95892140817d640e",
+    "result": "1c32feeb06ef6a0ad602e4078f068e4e9b4f68b5ce7cd39c844ebcfb0b6bdf7a",
     "edits": [
+      [
+        2,
+        2,
+        "#ifdef HMM2_PACKED\n#include \"hmm_platform.h\"\n"
+      ],
       [
         3,
         3,
-        "#include \"hmm_map_text.h\"\n"
+        "#endif\n#include \"hmm_map_text.h\"\n"
+      ],
+      [
+        1021,
+        1021,
+        "#ifdef HMM2_PACKED\nnamespace\n{\n    /* Клод (168): шаг героя по времени. hmmHeroPaceTick — на каждом тике CURRENT_HERO_DELAY во время хода: средний период\n     * тиков (мс, скользящее среднее 3/4), паузы от 250 мс не считаются. hmmHeroPaceSkip — в начале клетки: подшагов за\n     * тик столько, сколько оригинал с этой задержкой прошёл бы за период (×множитель скорости), округлённо до 1, 2 или 4\n     * (порог 1,4 и 2,8). Никогда не меньше исходного множителя; скорость 10 (прыжок) и 8–9 (уже 4) не меняются. */\n    uint64_t hmmHeroPaceLast = 0;\n    uint32_t hmmHeroPacePeriod = 0;\n\n    void hmmHeroPaceTick( const bool moving )\n    {\n        const uint64_t now = hmm_millis();\n        if ( moving && hmmHeroPaceLast != 0 && now - hmmHeroPaceLast < 250 ) {\n            const uint32_t passed = static_cast<uint32_t>( now - hmmHeroPaceLast );\n            hmmHeroPacePeriod = hmmHeroPacePeriod != 0 ? ( hmmHeroPacePeriod * 3 + passed + 2 ) / 4 : passed;\n        }\n        hmmHeroPaceLast = now;\n    }\n\n    int32_t hmmHeroPaceSkip()\n    {\n        const int32_t base = Game::HumanHeroAnimSpeedMultiplier();\n        const uint64_t delay = Game::getAnimationDelayValue( Game::DelayType::CURRENT_HERO_DELAY );\n#ifdef HMM2_HOST\n        if ( std::getenv( \"HMM2_NO_HERO_PACE\" ) ) {\n            return base;\n        }\n#endif\n        if ( base >= 4 || hmmHeroPacePeriod == 0 || delay == 0 ) {\n            return base;\n        }\n        const uint64_t tenths = static_cast<uint64_t>( base ) * hmmHeroPacePeriod * 10 / delay;\n        const int32_t skip = tenths >= 28 ? 4 : ( tenths >= 14 ? 2 : 1 );\n        return std::max( base, skip );\n    }\n}\n#endif\n\n"
       ],
       [
         1066,
@@ -401,6 +492,36 @@
         1070,
         1072,
         "                const auto header = fheroes2::hmm_map_text( event.title, fheroes2::FontType::normalYellow(), language );\n                const auto body = fheroes2::hmm_map_text( event.message, fheroes2::FontType::normalWhite(), language );\n"
+      ],
+      [
+        1104,
+        1104,
+        "#ifdef HMM2_PACKED\n    // Клод (168): подшагов за тик для текущей клетки (hmmHeroPaceSkip), постоянно до её конца.\n    int32_t hmmHeroSkip = Game::HumanHeroAnimSpeedMultiplier();\n#endif\n"
+      ],
+      [
+        1448,
+        1448,
+        "#ifdef HMM2_PACKED\n            hmmHeroPaceTick( isHeroMoving );\n#endif\n"
+      ],
+      [
+        1462,
+        1462,
+        "#ifdef HMM2_PACKED\n                    const int32_t heroMovementSkipValue = hmmHeroSkip;\n#else\n"
+      ],
+      [
+        1463,
+        1463,
+        "#endif\n"
+      ],
+      [
+        1518,
+        1518,
+        "#ifdef HMM2_PACKED\n                                hmmHeroSkip = hmmHeroPaceSkip();\n                                const int32_t heroMovementSkipValue = hmmHeroSkip;\n#else\n"
+      ],
+      [
+        1519,
+        1519,
+        "#endif\n"
       ]
     ]
   },
@@ -435,6 +556,38 @@
       ]
     ]
   },
+  "fheroes2/gui/interface_base.cpp": {
+    "base": "c1035b34206bb83346db7839add9ac8a98bc017225d7d792adaebcda0d90496a",
+    "result": "7164961c120064d29fb1bc55ee45fc71441b0e42ea8f254546242f10b3321d48",
+    "edits": [
+      [
+        30,
+        30,
+        "#ifdef HMM2_PACKED\n            /* Клод (06.12.2026, сборка 179): после боя экран проявляется из снимка, который окно боя сохранило при входе: карта в нём —\n             * ~900 обычных слоёв, а не окно карты. Такой список не влезает в FT812, и первый кадр шёл клетками процессора: в Unreal NG\n             * 3,8 с чёрного экрана, из них ~0,5 МБ чтений CPU-пикселей с SD; на плате — много дольше. Теперь перед проявлением карта\n             * перерисовывается обычным путём (окно карты, команды FT812). Картинка та же: снимок — это та же карта в начале боя. */\n            redraw( redrawMask | REDRAW_GAMEAREA );\n#else\n"
+      ],
+      [
+        31,
+        31,
+        "#endif\n"
+      ]
+    ]
+  },
+  "fheroes2/gui/ui_button.cpp": {
+    "base": "fa721cc544f7e02bfa5f6f18e3ddaf2281d6156076cfe7104aa7074228a518b9",
+    "result": "2f1fe51383c7a6ef014398f43092680e65d88c278fa595732cd84bd2418351da",
+    "edits": [
+      [
+        21,
+        21,
+        "#ifdef HMM2_PACKED\n#include \"hmm_resources.h\"\n#endif\n"
+      ],
+      [
+        726,
+        728,
+        "        const ptrdiff_t backgroundOffset\n            = ( background.width() - pressed.width() ) / 2 + static_cast<ptrdiff_t>( background.height() - pressed.height() ) * background.width() / 2;\n        const uint8_t * backgroundImage = nullptr;\n#ifdef HMM2_PACKED\n        // Клод (06.12.2026, сборка 178): фон кнопки — STONEBAK 640x480, 300 КБ CPU-пикселей ради куска размером с кнопку. Unreal NG\n        // с балластом (тест 178b): в тесном режиме этот запрос 307200 Б в начале боя (окно «Да/Нет») не нашёл куска и уронил игру,\n        // как плата 06.12 на 177 (StoredSprite::image). Теперь распаковываются только строки, которые читает цикл ниже: те же\n        // байты по тем же смещениям (смещение (h-ph)*w/2 при нечётной разнице начинается с середины строки — строки берутся целиком).\n        fheroes2::Image backgroundRows;\n        {\n            uint32_t key;\n            const int32_t width = background.width();\n            const ptrdiff_t last = backgroundOffset + static_cast<ptrdiff_t>( pressed.height() - 1 ) * width + pressed.width() - 1;\n            const int32_t firstRow = static_cast<int32_t>( backgroundOffset / width );\n            const int32_t endRow = std::min( background.height(), static_cast<int32_t>( last / width ) + 1 );\n            if ( backgroundOffset >= 0 && endRow > firstRow && hmm_resource_id( background, key )\n                 && hmm_resource_region( key, 0, firstRow, width, endRow - firstRow, backgroundRows ) ) {\n                backgroundImage = backgroundRows.image() + ( backgroundOffset - static_cast<ptrdiff_t>( firstRow ) * width );\n            }\n        }\n#endif\n        if ( backgroundImage == nullptr ) {\n            backgroundImage = background.image() + backgroundOffset;\n        }\n"
+      ]
+    ]
+  },
   "fheroes2/gui/ui_language.cpp": {
     "base": "92f464463e9bfb2ea2689ae156e93b839d95b091c3ec7d2970fca9ffefc5024a",
     "result": "9bc5c912333203ede49c0eab43bfe060c0bce1c8962b53ff7ed7fab8a0c22f81",
@@ -463,6 +616,27 @@
         215,
         216,
         "    #endif\n}\n"
+      ]
+    ]
+  },
+  "fheroes2/gui/ui_tool.cpp": {
+    "base": "96f6239f7fd2fe1a234f2a085578f274fa174b56f348572448dbdd36a06c934a",
+    "result": "2f4726c6cf17b4ea0b9ba6dbf53a7ba7b27f58bd9aa39d60544f32988379528b",
+    "edits": [
+      [
+        1,
+        1,
+        "#include \"hmm_platform.h\"\n#include <cstdio>\n#include <new>\n"
+      ],
+      [
+        90,
+        90,
+        "        /* Клод (05.12.2026, сборка 177): затемнение на CPU держит копию участка экрана (весь экран — 307200 байт одним куском). На плате\n         * 05.12 (176) перед боем такой кусок не нашёлся при 450 КБ свободных, и bad_alloc закрыл игру. Теперь причина пути CPU пишется\n         * в журнал, а при нехватке памяти затемнение пропускается: экран сразу тёмный (или как есть), игра идёт дальше. */\n        {static unsigned reports;if(reports<8){++reports;char m[96];std::snprintf(m,sizeof m,\"HMM2 FADE cpu why=%u roi=%d,%d %dx%d\",\n            hmm_gpu_fade_why(fadeRoi.x,fadeRoi.y,fadeRoi.width,fadeRoi.height),int(fadeRoi.x),int(fadeRoi.y),int(fadeRoi.width),int(fadeRoi.height));hmm_log(m);}}\n        try{\n"
+      ],
+      [
+        136,
+        136,
+        "#ifdef HMM2_PACKED\n        }catch(const std::bad_alloc &){\n            hmm_log(\"HMM2 FADE cpu: no memory, fade skipped\");\n            try{if(endAlpha==fullDarkAlpha)Fill(display,fadeRoi.x,fadeRoi.y,fadeRoi.width,fadeRoi.height,0);display.render(fadeRoi);}catch(const std::bad_alloc &){}\n        }\n#endif\n"
       ]
     ]
   },

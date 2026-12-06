@@ -13,6 +13,13 @@ static struct {void *(*alloc)(size_t,int);void (*test_free)(void*);} mock_core={
 static void hmm_log(const char *s){(void)s;}
 void hmm_cache_trim(void){}
 void hmm_cache_last_resort(void){}
+// Клод (175): подмена отдачи области звуков: rescue_bytes — сколько «отдаётся», и после неё ядро снова даёт память.
+static unsigned rescue_calls,rescue_bytes;
+unsigned hmm_audio_pool_rescue(void){++rescue_calls;if(!rescue_bytes)return 0;const unsigned n=rescue_bytes;rescue_bytes=0;fail_core=0;return n;}
+// Клод (176): подмена отдачи области мира — второй этап после области звуков.
+// Клод (178): world_skip — сколько ближайших вызовов ничего не отдают (первая ступень, петли, отложена или пуста).
+static unsigned world_calls,world_bytes,world_skip;
+unsigned hmm_world_cache_rescue(void){++world_calls;if(world_skip){--world_skip;return 0;}if(!world_bytes)return 0;const unsigned n=world_bytes;world_bytes=0;fail_core=0;return n;}
 static uint64_t scratch[40000];static unsigned scratch_enabled,scratch_busy;
 static void *donation;
 void *hmm_gpu_heap_page(size_t n){void *p=donation;if(p){assert(n<=3328);donation=NULL;}return p;}
@@ -92,5 +99,63 @@ int main(void){
     a=test_malloc(3000);assert(a&&core_calls==calls);memset(a,0x59,3000);assert(test_realloc(a,2900)==a);test_free(a);
     a=test_malloc(192);assert(a&&core_calls==calls);test_free(a);fail_core=0;
     release_spare_pages();assert(!hmm_heap_small_bytes&&!hmm_heap_big_bytes&&!hmm_heap_big_count);free(medium_region);
+    // Клод (178): область 104 КиБ — отрезок 0 средней кучи; тест отдал её сам, отрезков больше нет.
+    medium_region=NULL;segment_count=0;
+    // Клод (175): отказ ядра после сброса кэшей — malloc просит область звуков и повторяет; без неё возвращает 0.
+    // Клод (178): здесь окна арены нет — ступени мира две, и обе пусты.
+    scratch_enabled=0;
+    fail_core=1;rescue_calls=0;rescue_bytes=0;world_calls=0;world_bytes=0;assert(!test_malloc(70000)&&rescue_calls==1&&world_calls==2);
+    fail_core=1;rescue_bytes=196608;a=test_malloc(70000);assert(a&&rescue_calls==2&&world_calls==2&&!fail_core);test_free(a);
+    // Клод (176): область звуков уже отдана — запрос проходит после отдачи области мира; при успехе звука мир не трогается.
+    fail_core=1;rescue_bytes=0;world_bytes=678912;a=test_malloc(70000);assert(a&&rescue_calls==3&&world_calls==3&&!fail_core);test_free(a);
+    // Клод (178): первая ступень мира (петли) ничего не дала — вторая (арена) отдаёт, запрос проходит.
+    fail_core=1;world_skip=1;world_bytes=393216;a=test_malloc(70000);assert(a&&rescue_calls==4&&world_calls==5&&!fail_core);test_free(a);
+    // Клод (178): запрос от 64 КиБ берёт окно арены раньше звука и мира; меньший окно не трогает и идёт к звуку.
+    scratch_enabled=1;fail_core=1;rescue_bytes=196608;world_bytes=0;
+    a=test_malloc(70000);assert(a&&scratch_busy&&rescue_calls==4&&world_calls==5&&fail_core);memset(a,0x6b,70000);
+    void *small3k=test_malloc(3000);assert(small3k&&!fail_core&&rescue_calls==5&&world_calls==5);
+    test_free(small3k);test_free(a);assert(!scratch_busy&&!hmm_heap_big_bytes);
+    // Клод (178): подаренные отрезки. Ядро отказывает во всём; окна арены нет.
+    scratch_enabled=0;fail_core=1;rescue_bytes=0;world_bytes=0;release_spare_pages();
+    assert(!test_malloc(20736));
+    // невыровненный блок: начало отрезка — на 8, освобождать — исходный указатель
+    uint8_t *odd=malloc(16384+4);assert(odd&&hmm_heap_donate(odd+4,16384)&&segments[0].base==odd+8&&segments[0].block==odd+4);
+    segment_count=0;free(odd);
+    uint8_t *pool=malloc(196608);assert(pool);
+    assert(!hmm_heap_donate(pool,4096)&&hmm_heap_donate(pool,196608)&&segment_count==1);
+    // средний запрос — из отрезка, без ядра
+    calls=core_calls;void *m1=test_malloc(20736),*m2=test_malloc(34992);assert(m1&&m2&&core_calls==calls);memset(m1,0x11,20736);memset(m2,0x22,34992);
+    // мелкий (257..4095) и объект страницы — только когда ядро отказало, тоже из отрезка
+    void *s1=test_malloc(3000);assert(s1&&medium_segment(s1));memset(s1,0x33,3000);
+    void *o1=test_malloc(128);assert(o1&&medium_segment(o1));memset(o1,0x44,128);
+    // больше 64 КиБ — тоже, когда ядро отказало
+    void *big=test_malloc(100000);assert(big&&medium_segment(big));memset(big,0x55,100000);
+    for(unsigned i=0;i<20736;++i)assert(((uint8_t*)m1)[i]==0x11);
+    for(unsigned i=0;i<34992;++i)assert(((uint8_t*)m2)[i]==0x22);
+    test_free(big);test_free(m1);test_free(s1);test_free(o1);release_spare_pages();
+    // конец мира: отрезок с живым блоком отслуживает, обычный запрос его обходит, а при отказе ядра берёт
+    hmm_heap_world_end();assert(segment_count==1&&segments[0].retired);
+    fail_core=0;calls=core_calls;m1=test_malloc(20736);assert(m1&&!medium_segment(m1)&&core_calls==calls+1);test_free(m1);
+    fail_core=1;m1=test_malloc(20736);assert(m1&&medium_segment(m1));test_free(m1);
+    // последний живой блок ушёл — отрезок отдан ядру
+    test_free(m2);assert(segment_count==0&&!hmm_heap_mid_bytes);
+    // пустой подаренный отрезок уходит в конце мира сразу; план нового мира возвращает отслужившие в строй
+    pool=malloc(196608);assert(hmm_heap_donate(pool,196608));
+    uint8_t *arena=malloc(393216);assert(hmm_heap_donate(arena,393216)&&segment_count==2);
+    m1=test_malloc(307200);assert(m1&&medium_segment(m1)==&segments[1]);
+    hmm_heap_world_end();assert(segment_count==1&&segments[0].retired);
+    medium_region=(uint8_t*)1;hmm_heap_plan();assert(!segments[0].retired);medium_region=NULL;
+    hmm_heap_world_end();test_free(m1);assert(segment_count==0);
+    fail_core=0;assert(!hmm_heap_mid_bytes&&!hmm_heap_big_bytes&&!hmm_heap_big_count);
+    // Клод (178): свободная страница Draw из средней кучи становится страницей объектов — заголовок её блока цел, блок занят.
+    pool=malloc(196608);assert(hmm_heap_donate(pool,196608));fail_core=1;release_spare_pages();
+    donation=test_malloc(1664);assert(donation&&medium_segment(donation));
+    {header *dh=(header*)donation-1;void *obj=test_malloc(128);assert(obj&&!donation&&dh->h.owner==MEDIUM_OWNER&&dh->h.size==1664);
+     memset(obj,0x66,128);void *mid=test_malloc(20000);assert(mid);memset(mid,0x77,20000);
+     assert((uint8_t*)mid+20000<=(uint8_t*)dh||(uint8_t*)mid>=(uint8_t*)(dh+1)+1664);
+     for(unsigned i=0;i<128;++i)assert(((uint8_t*)obj)[i]==0x66);
+     test_free(obj);release_spare_pages();test_free(mid);}
+    assert(((medium_block*)segments[0].base)->span==segments[0].bytes&&!hmm_heap_mid_bytes);
+    hmm_heap_world_end();assert(segment_count==0);fail_core=0;
     printf("Heap: 20000 mixed operations, data preservation, realloc failure, coalescing OK; medium peak=%zu\n",hmm_heap_mid_peak);
 }

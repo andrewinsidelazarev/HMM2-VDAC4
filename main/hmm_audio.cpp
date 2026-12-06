@@ -303,6 +303,18 @@ LoopBuffer *loop_alloc(uint32_t offset,uint32_t n){
  * и смешивается только из памяти. Занятые каналами звуки не вытесняются; вытесняются давно не звучавшие. Не влез — прежний путь. */
 constexpr uint32_t sound_pool_bytes=192*1024;constexpr unsigned sound_slots_max=24;
 uint8_t *sound_pool;LoopBuffer sound_slots[sound_slots_max];uint32_t sound_clock;
+// Клод (05.12.2026, сборка 175): отдача области по отказу malloc (hmm_audio_pool_rescue). sound_reading — поток игры читает звук
+// в область без замка (sound_get); pool_drop: 1 — просьба задаче звука, 3 — она снимает звуки области, 2 — сняты.
+std::atomic<bool> sound_reading{false};std::atomic<int> pool_drop{0};
+// Клод (05.12.2026, сборка 176): loops_drop — то же для петель в области мира (hmm_audio_loops_rescue): 1 — просьба, 3 — снимает,
+// 2 — сняты.
+std::atomic<int> loops_drop{0};
+void loop_release(Effect &e);
+// Только под AudioLock: каналы, играющие из области, остановлены, места области пусты.
+void pool_detach(){for(auto &e:effects)if(e.whole&&e.whole->pooled){e.active=false;loop_release(e);}for(auto &x:sound_slots)x=LoopBuffer{};}
+// Клод (176): только под AudioLock. Петли отпускают буферы области мира и доигрывают страницами кэша семплов (как прежний
+// hmm_audio_drop_loops); область больше не выдаётся: ёмкость 0, новое поколение отзывает и заём фона спрайтами.
+void loops_detach(){for(auto &e:effects)if(e.whole&&!e.whole->pooled)loop_release(e);loop_region=nullptr;loop_capacity=0;++loop_generation;}
 // Только под AudioLock: свободный участок n байт в области; при нехватке вытесняются давно не звучавшие свободные звуки.
 LoopBuffer *sound_place(uint32_t n){
     if(!sound_pool||!n||n>sound_pool_bytes)return nullptr;
@@ -326,7 +338,9 @@ LoopBuffer *sound_get(uint32_t offset,uint32_t n){
         for(auto &x:sound_slots)if(x.data&&x.offset==offset&&x.size==n&&x.filled==n){++x.users;x.stamp=++sound_clock;return &x;}
         b=sound_place(n);if(!b)return nullptr;b->offset=offset;b->size=n;b->filled=0;b->users=1;
     }
-    const bool ok=hmm_package_read(offset,b->data,n)==n;
+    // Клод (175): пока идёт чтение в область, отказ malloc внутри него область не отдаёт (hmm_audio_pool_rescue).
+    struct Reading {Reading(){sound_reading=true;}~Reading(){sound_reading=false;}};
+    bool ok;{Reading reading;ok=hmm_package_read(offset,b->data,n)==n;}
     AudioLock lock;
     if(!ok){*b=LoopBuffer{};return nullptr;}
     hmm_sfx_bytes+=n;b->filled=n;b->stamp=++sound_clock;return b;
@@ -436,6 +450,10 @@ void output_task(void*){
     // прежде задача кончалась и до выхода из игры звука не было (SD timeout в журнале сборки 68). Следующий Music::Play откроет песню заново.
     while(running){
         try {
+            // Клод (175): просьба потока игры отдать область звуков (hmm_audio_pool_rescue): каналы области снимаются под своим замком.
+            {int want=1;if(pool_drop.compare_exchange_strong(want,3)){AudioLock lock;pool_detach();pool_drop.store(2);}}
+            // Клод (176): просьба отпустить петли в области мира (hmm_audio_loops_rescue).
+            {int want=1;if(loops_drop.compare_exchange_strong(want,3)){AudioLock lock;loops_detach();loops_drop.store(2);}}
             const uint32_t queued=hmm_core->pcm_queued_ms?hmm_core->pcm_queued_ms():0;
             if(queued>220){hmm_core->delay(2);continue;}
             if(had_audio&&!queued&&hmm_core->pcm_queued_ms){++starves;log_audio("AUDIO underrun count=%u",starves);}
@@ -610,17 +628,77 @@ extern "C" void hmm_audio_pool(int enable){
 #ifdef HMM2_HOST
         sound_pool=static_cast<uint8_t*>(std::malloc(sound_pool_bytes));
 #else
-        void *probe=hmm_core->alloc(sound_pool_bytes+256u*1024u,ZM_MEM_PSRAM);if(!probe)return;hmm_core->free(probe);
+        void *probe=hmm_core->alloc(sound_pool_bytes+256u*1024u,ZM_MEM_PSRAM);if(!probe){log_audio("HMM2 SOUNDPOOL 0");return;}hmm_core->free(probe);
         sound_pool=static_cast<uint8_t*>(hmm_core->alloc(sound_pool_bytes,ZM_MEM_PSRAM));
+        // Клод (175): есть ли область в этом мире — по журналу понятно, было ли что отдать при отказе malloc.
+        log_audio("HMM2 SOUNDPOOL %u",sound_pool?unsigned(sound_pool_bytes):0u);
 #endif
         return;
     }
     if(!sound_pool)return;
-    {AudioLock lock;for(auto &e:effects)if(e.whole&&e.whole->pooled){e.active=false;loop_release(e);}for(auto &x:sound_slots)x=LoopBuffer{};}
+    {AudioLock lock;pool_detach();}
 #ifdef HMM2_HOST
     std::free(sound_pool);
 #else
     hmm_core->free(sound_pool);
 #endif
     sound_pool=nullptr;
+}
+/* Клод (05.12.2026, сборка 175): отказ malloc после сброса кэшей (hmm_heap.c). На плате 05.12 перед вторым боем запрос 20736 байт
+ * (пиксели окна «Преследовать?», Image::_hmmData) не нашёл цельного куска при 259 КБ свободной PSRAM: куча раздроблена, игра упала
+ * с bad_alloc. Область звуков — 192 КиБ одним куском: отдаём её ядру, и запрос помещается. Звуки до следующего плана мира идут прежним
+ * путём страниц. Замок звука отсюда не берётся: задача звука держит его и во время чтения SD, а поток игры может звать malloc посреди
+ * своего чтения — взаимная блокировка. Каналы области снимает сама задача звука по просьбе; ждём не дольше 200 мс, без ответа
+ * область остаётся, как прежде. Возвращает число отданных байт. */
+#ifndef HMM2_HOST
+extern "C" int hmm_heap_donate(void*,size_t);
+#endif
+extern "C" unsigned hmm_audio_pool_rescue(){
+    if(!sound_pool||sound_reading)return 0;
+#ifdef HMM2_HOST
+    hmm_audio_pool(0);
+#else
+    const uintptr_t self=thread_id();
+    if(audio_lock_owner==self||self==audio_task_id)return 0;
+    if(running&&!finished){
+        pool_drop.store(1);
+        const uint32_t start=uint32_t(hmm_millis());
+        while(pool_drop.load()!=2){
+            int want=1;
+            if(uint32_t(hmm_millis())-start>=200&&pool_drop.compare_exchange_strong(want,0)){log_audio("HMM2 HEAP rescue: audio task busy");return 0;}
+            hmm_core->delay(1);
+        }
+        pool_drop.store(0);
+    }else {AudioLock lock;pool_detach();}
+    // Клод (06.12.2026, сборка 178): область — средней куче (hmm_heap_donate), а не ядру: там её не раздробят мелкие объекты.
+    const bool kept=hmm_heap_donate(sound_pool,sound_pool_bytes);if(!kept)hmm_core->free(sound_pool);sound_pool=nullptr;
+    log_audio("HMM2 HEAP rescue: sound pool %u %s",unsigned(sound_pool_bytes),kept?"to medium heap":"released");
+#endif
+#ifdef HMM2_HOST
+    log_audio("HMM2 HEAP rescue: sound pool %u released",unsigned(sound_pool_bytes));
+#endif
+    return sound_pool_bytes;
+}
+/* Клод (05.12.2026, сборка 176): второй этап по отказу malloc — постоянная область мира (hmm_world_cache_rescue, hmm_resources.cpp)
+ * отдаётся ядру целиком, а в её начале живут петли звуков. Перед этим петли отпускают свои буферы. Как и для области звуков, замок
+ * отсюда не берётся: снимает задача звука по просьбе, ждём не дольше 200 мс. 1 — петли больше не ссылаются на область, 0 — нельзя. */
+extern "C" int hmm_audio_loops_rescue(){
+    if(!loop_region)return 1;
+#ifdef HMM2_HOST
+    {AudioLock lock;loops_detach();}
+#else
+    const uintptr_t self=thread_id();
+    if(audio_lock_owner==self||self==audio_task_id)return 0;
+    if(running&&!finished){
+        loops_drop.store(1);
+        const uint32_t start=uint32_t(hmm_millis());
+        while(loops_drop.load()!=2){
+            int want=1;
+            if(uint32_t(hmm_millis())-start>=200&&loops_drop.compare_exchange_strong(want,0)){log_audio("HMM2 HEAP rescue: audio task busy (loops)");return 0;}
+            hmm_core->delay(1);
+        }
+        loops_drop.store(0);
+    }else {AudioLock lock;loops_detach();}
+#endif
+    return 1;
 }

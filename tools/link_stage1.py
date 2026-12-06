@@ -1,6 +1,6 @@
 """Codex: окончательная линковка приложения с принимаемыми загрузчиком секциями."""
 from pathlib import Path
-import argparse,json,subprocess,struct,sys
+import argparse,json,os,subprocess,struct,sys
 from compile_probe import ROOT,TC,SDK
 from link_probe import FW
 from prepare_stage1 import BASE
@@ -58,8 +58,13 @@ def main():
     budget=dict(capacity=1703936,module_bytes=size,module_footprint=footprint(size),ogg_payload_max=36864,
                 ogg_footprint=footprint(36864),index_footprint=footprint(680))
     budget['spare']=budget['capacity']-sum(budget[k] for k in ('module_footprint','ogg_footprint','index_footprint'))
+    # Клод (167): прошивка 0.1.146+ кладёт принятый модуль на USB-флешку (/usb/ELF), и тогда действует только предел модуля 2 МБ.
+    # У платы пользователя флешка есть. HMM2_MODULE_ON_USB=1 — сборка для такой платы: переполнение кэша ESP только отмечается.
+    budget['module_limit']=2*1024*1024;budget['usb_drive_required']=budget['spare']<0
     (OUT/'cache_budget.json').write_text(json.dumps(budget,indent=2),encoding='utf-8')
-    assert budget['spare']>=0,f'ELF {size} bytes does not fit alongside OGG.ELF'
+    assert size<=budget['module_limit'],f'ELF {size} bytes exceeds the 2 MB module limit'
+    if os.environ.get('HMM2_MODULE_ON_USB')!='1':assert budget['spare']>=0,f'ELF {size} bytes does not fit alongside OGG.ELF'
+    elif budget['spare']<0:print(f'ELF {size} bytes: ESP module cache short by {-budget["spare"]} bytes; needs the USB drive (HMM2_MODULE_ON_USB=1)',flush=True)
     print(run([TC/'xtensa-esp32s3-elf-size.exe','-A','HMM2.ELF'],'size.txt'),flush=True)
     p=subprocess.run([sys.executable,str(FW.parent/'Sound/tools/check_module_symbols.py'),str(OUT/'HMM2.ELF')],capture_output=True)
     (OUT/'check.log').write_bytes(p.stdout+p.stderr);print((p.stdout+p.stderr).decode(errors='replace'),flush=True);return p.returncode

@@ -35,9 +35,20 @@ def used_clips():
     return sorted(video),sorted(audio)
 
 def find_smk(name):
-    for p in ANIM.iterdir():
-        if p.name.upper()==name:return p
+    # Expansion previews are stored in DATA in some original distributions.
+    for folder in (ANIM,ANIM.parent/'DATA'):
+        if not folder.is_dir():continue
+        for p in folder.iterdir():
+            if p.is_file() and p.name.upper()==name.upper():return p
     return None
+
+def first_palette(path,w,h):
+    cmd=[FFMPEG,'-hide_banner','-loglevel','error','-nostdin','-i',str(path),
+         '-frames:v','1','-pix_fmt','pal8','-f','rawvideo','-']
+    raw=subprocess.run(cmd,check=True,capture_output=True).stdout
+    if len(raw)!=w*h+1024:raise ValueError('Invalid pal8 first frame: '+str(path))
+    pal=raw[-1024:]
+    return b''.join(pal[i*4:i*4+3][::-1] for i in range(256))
 
 def smk_header(path):
     b=path.read_bytes()[:104]
@@ -89,10 +100,11 @@ def encode_audio(path,tracks,out):
     subprocess.run(cmd,check=True)
 
 def main():
-    global ANIM
-    ap=argparse.ArgumentParser();ap.add_argument('--out',type=Path,default=OUT);ap.add_argument('--anim-dir',type=Path,default=ANIM);ap.add_argument('--only',nargs='*');args=ap.parse_args()
+    global ANIM,SOURCES
+    ap=argparse.ArgumentParser();ap.add_argument('--out',type=Path,default=OUT);ap.add_argument('--anim-dir',type=Path,default=ANIM);ap.add_argument('--only',nargs='*');ap.add_argument('--source-dir',type=Path,default=SOURCES);args=ap.parse_args()
     ANIM=args.anim_dir
     args.out.mkdir(parents=True,exist_ok=True)
+    SOURCES=args.source_dir
     video,audio=used_clips();report=[];missing=[]
     for name,video_on in [(n,True) for n in video]+[(n,False) for n in audio]:
         if args.only and name not in args.only:continue
@@ -100,21 +112,24 @@ def main():
         if not path:missing.append(name);continue
         w,h,count,us,flags,tracks=smk_header(path);stem=name[:-4].lower()
         if tracks:encode_audio(path,tracks,args.out/(stem+'.ogg'))
-        table=bytearray();blobs=[];item=dict(name=name,tracks=tracks)
+        table=bytearray();blobs=[];item=dict(name=name,tracks=tracks,source=str(path),source_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        palette=first_palette(path,w,h) if name in ('IVYPOL.SMK','IVYVOY.SMK','IVYWIZ.SMK','IVYDES.SMK') else b''
+        if palette:item['palette_sha256']=hashlib.sha256(palette).hexdigest()
         if video_on:
             frames,q,rate,peak,w,h=build_video(path,us);count=len(frames)
-            header=(24+count*8+511)&~511;at=header;seen={}
+            header=(24+count*8+len(palette)+511)&~511;at=header;seen={}
             for jpeg in frames:
                 key=hashlib.sha1(jpeg).digest()
                 if key in seen:table+=struct.pack('<II',*seen[key]);continue
                 blob=mini_avi(jpeg,w,h);seen[key]=(at,len(blob));table+=struct.pack('<II',at,len(blob));blobs.append(blob);at+=len(blob)
             item.update(q=q,rate=rate,peak=peak,frames=count,unique=len(seen))
-        record=struct.pack('<4s5I',b'HMV1',w,h,count,us,(1 if tracks else 0)|(0 if video_on else 2))+bytes(table)
+        record=struct.pack('<4s5I',b'HMV1',w,h,count,us,(1 if tracks else 0)|(0 if video_on else 2)|(4 if palette else 0))+bytes(table)+palette
         record+=bytes(-len(record)&511)
         (args.out/(stem+'.smk')).write_bytes(record+b''.join(blobs))
         item['bytes']=len(record)+sum(len(b) for b in blobs);report.append(item)
         print(item,flush=True)
     (args.out/'manifest.json').write_text(json.dumps(dict(missing=missing,clips=report),indent=1),encoding='utf-8')
+    if missing:raise RuntimeError('Required source clips missing: '+', '.join(missing))
     total=sum(i['bytes'] for i in report)+sum(p.stat().st_size for p in args.out.glob('*.ogg'))
     print('Клипов',len(report),'МиБ',total//1048576,'нет файла',missing)
 if __name__=='__main__':main()

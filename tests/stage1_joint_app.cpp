@@ -57,6 +57,8 @@ size_t hmm_heap_big_bytes,hmm_heap_big_peak,hmm_heap_big_count;
 // Codex: в нативном совместном стенде нет распределителя PSRAM целевого ELF.
 size_t hmm_heap_mid_bytes,hmm_heap_mid_peak,hmm_heap_small_bytes;
 unsigned hmm_heap_small_pages(void){return 0;}
+// Клод (178): объём средней кучи для строки MEMR; в нативном стенде её нет.
+size_t hmm_heap_segments_bytes(void){return 0;}
 volatile int hmm_running,hmm_done,hmm_state;
 uint32_t hmm_package_size,hmm_frames;
 char hmm_error[96];
