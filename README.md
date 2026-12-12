@@ -12,6 +12,13 @@
 и ввод на ZX Evolution / TS-Config. Графику выводит эмулятор FT812 в Tang Slot 1:
 спрайты, отсечение, прозрачность окон и тени задаются [аппаратными командами](docs/FT812_API.md).
 
+## Статья о порте
+
+Описание порта и полный комплект для SD-карты — в статье на сайте ZX Evolution:
+
+- [Heroes of Might and Magic II для ZX Evolution / VDAC4](https://zx-evolution.com/our-products/heroes-2-vdac4/) — на русском;
+- [Heroes of Might and Magic II for ZX Evolution / VDAC4](https://zx-evolution.com/en/our-products-en/heroes-2-vdac4-en/) — in English.
+
 ## Исходники порта
 
 В репозитории опубликована платформенная часть актуальной сборки 179:
