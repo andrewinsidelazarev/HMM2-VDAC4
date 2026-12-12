@@ -91,3 +91,6 @@
 
 # FAT32 driver fixes by its author, applied to e728390 for the loader
 !/launcher/fat32_driver_e728390.diff
+
+# Loading screen for README (the loader splash, rendered from _HMM2.SPG)
+!/docs/images/hmm2-loading.jpg

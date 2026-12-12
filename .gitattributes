@@ -10,3 +10,6 @@
 
 # Preserve the SD kit bytes and checksums on every platform
 /_SD/** -text
+
+# README images
+/docs/images/** binary

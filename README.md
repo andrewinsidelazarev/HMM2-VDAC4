@@ -1,5 +1,7 @@
 # HMM2-VDAC4
 
+![Загрузочный экран HMM2 VDAC4: логотип Heroes of Might and Magic II, надпись ZX Evolution, рыцарь с мечом и полоса загрузки](docs/images/hmm2-loading.jpg)
+
 **Игра для ZX Evolution с VDAC4, сделана на основе OpenHMM2 (fheroes2 1.1.17).**
 
 **Игровой архив `HMM2.DAT` с графикой, картами, музыкой, звуками и роликами
