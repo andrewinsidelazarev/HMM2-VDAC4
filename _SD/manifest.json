@@ -4,7 +4,7 @@
   "requires_game_dat": true,
   "required_dat_path": "GAMES/VDAC4/HMM2 VDAC4/HMM2.DAT",
   "required_dat_bytes": 561203136,
-  "required_dat_sha256": "e5e7da0243fc57172bbc96cca954fbaccdc3f55bc94d3d46394064ecc06bac6d",
+  "required_dat_sha256": "4849d5f29d711d7bf47009317cea9b1f9e9390228c57af719c784722502a062a",
   "runtime_files": [
     {
       "path": "GAMES/VDAC4/HMM2 VDAC4/_HMM2.SPG",
